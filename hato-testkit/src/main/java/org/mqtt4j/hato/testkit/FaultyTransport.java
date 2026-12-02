@@ -184,7 +184,9 @@ public final class FaultyTransport implements Transport {
                     return;
                 }
                 int size = bytes == null ? 0 : bytes.length;
-                if (incoming.size() == RECEIVE_CHUNK_LIMIT
+                // The bound counts chunks of input only, so that the delegate's close, which
+                // comes once and last, still follows a full queue of held input.
+                if ((bytes != null && incoming.size() == RECEIVE_CHUNK_LIMIT)
                         || size > RECEIVE_BYTE_LIMIT - retainedBytes) {
                     throw new MqttCapacityException("Delayed receive capacity");
                 }

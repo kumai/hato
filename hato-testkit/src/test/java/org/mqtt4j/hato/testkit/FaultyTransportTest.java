@@ -1163,6 +1163,36 @@ class FaultyTransportTest {
         }
     }
 
+    @Test
+    void a_delegate_close_behind_held_input_at_the_bound_arrives_after_that_input()
+            throws Exception {
+        // Arrange
+        var clock = new ManualTimerScheduler();
+        var delegate = new Delegate();
+        try (var sut = new FaultyTransport(delegate, clock)) {
+            var receiver = new Receiver();
+            sut.start(URI.create("mqtt://localhost"), Duration.ofSeconds(1), receiver);
+            sut.receiveDelay(Duration.ofSeconds(10));
+            for (int i = 0; i < 256; i++) {
+                delegate.listener.join().onBytes(new byte[] {(byte) i});
+            }
+            var failure = new IOException("peer closed");
+
+            // Act
+            delegate.listener.join().onClosed(failure);
+
+            // Assert: the close takes no room from the input, which arrives whole before it.
+            assertThat(receiver.end).isNotDone();
+            clock.advance(Duration.ofSeconds(10));
+            assertThat(receiver.received).containsExactlyElementsOf(
+                    IntStream.range(0, 256).mapToObj(i -> (byte) i).toList()
+            );
+            assertThat(receiver.end.get(5, SECONDS)).isSameAs(failure);
+            assertThat(receiver.closures).isEqualTo(1);
+            assertThat(clock.pendingTaskCount()).isZero();
+        }
+    }
+
     private static final class Delegate implements Transport {
 
         final CompletableFuture<Listener> listener = new CompletableFuture<>();
