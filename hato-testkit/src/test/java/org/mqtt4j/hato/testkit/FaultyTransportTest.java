@@ -633,6 +633,41 @@ class FaultyTransportTest {
     }
 
     @Test
+    void a_scheduler_failure_after_the_timer_wrote_the_send_ends_the_connection()
+            throws Exception {
+        // Arrange: a scheduler that runs a timer at once and fails afterwards.
+        var failure = new IllegalStateException("The scheduler failed");
+        TimerScheduler failing = new TimerScheduler() {
+            @Override
+            public long nanoTime() {
+                return 0;
+            }
+
+            @Override
+            public Cancellable schedule(Duration delay, Runnable task) {
+                task.run();
+                throw failure;
+            }
+        };
+        var delegate = new Delegate();
+        delegate.completeInline = true;
+        try (var sut = new FaultyTransport(delegate, failing)) {
+            var receiver = new Receiver();
+            sut.start(URI.create("mqtt://localhost"), Duration.ofSeconds(1), receiver);
+            sut.sendDelay(Duration.ofSeconds(1));
+
+            // Act
+            Transport.SendResult result = sut.send(1, new byte[] {42});
+
+            // Assert: the delegate has taken the bytes, so the send stays accepted.
+            assertThat(result).isEqualTo(ACCEPTED);
+            assertThat(delegate.sent).extracting(Send::ticket).containsExactly(1L);
+            assertThat(receiver.sent).containsExactly(1L);
+            assertThat(receiver.end.get(5, SECONDS)).isSameAs(failure);
+        }
+    }
+
+    @Test
     void a_send_whose_clock_fails_once_its_timer_is_set_leaves_no_timer_behind() {
         // Arrange: a scheduler whose clock fails at the first reading after a timer is set.
         var clock = new ManualTimerScheduler();

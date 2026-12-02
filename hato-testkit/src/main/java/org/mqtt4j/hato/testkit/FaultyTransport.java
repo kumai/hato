@@ -352,11 +352,17 @@ public final class FaultyTransport implements Transport {
             );
         } catch (RuntimeException | Error failure) {
             synchronized (this) {
-                if (outgoing == pending) {
-                    outgoing = null;
+                if (!pending.forwarded) {
+                    if (outgoing == pending) {
+                        outgoing = null;
+                    }
+                    throw failure;
                 }
             }
-            throw failure;
+            // The timer ran before the scheduler failed and handed the send to the delegate, so
+            // the send stays accepted and the failure ends the connection, as after acceptance.
+            disconnect(failure);
+            return SendResult.ACCEPTED;
         }
         try {
             synchronized (this) {
