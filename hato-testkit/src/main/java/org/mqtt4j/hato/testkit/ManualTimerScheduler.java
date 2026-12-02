@@ -33,8 +33,21 @@ public final class ManualTimerScheduler implements TimerScheduler {
 
     @Override
     public synchronized Cancellable schedule(Duration delay, Runnable action) {
-        long nanos = nonnegativeNanos(delay);
-        var task = new Task(Math.addExact(now, nanos), sequence++, requireNonNull(action, "task"));
+        return scheduleAt(Math.addExact(now, nonnegativeNanos(delay)), action);
+    }
+
+    // Schedules `action` at `deadline` on this clock, or at the time now if the clock has passed
+    // it, so that the clock never runs back. A caller that worked out the deadline earlier keeps
+    // it, however the clock moved meanwhile (see FaultyTransport). The deadline is compared by
+    // difference, as callers compare deadlines that may have wrapped around: one beyond what
+    // the clock can reach fails as schedule does.
+    synchronized Cancellable scheduleAt(long deadline, Runnable action) {
+        long left = deadline - now;
+        var task = new Task(
+                left > 0 ? Math.addExact(now, left) : now,
+                sequence++,
+                requireNonNull(action, "task")
+        );
         tasks.add(task);
         return () -> cancel(task);
     }

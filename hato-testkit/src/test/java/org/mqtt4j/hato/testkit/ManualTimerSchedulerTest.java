@@ -51,4 +51,51 @@ class ManualTimerSchedulerTest {
         assertThatThrownBy(() -> sut.advance(Duration.ofNanos(-1)))
                 .isInstanceOf(IllegalArgumentException.class);
     }
+
+    @Test
+    void a_deadline_set_part_way_through_an_advance_is_kept_in_that_advance() {
+        // Arrange: a task half way through the advance sets another task at a deadline that it
+        // worked out before the clock moved.
+        var sut = new ManualTimerScheduler();
+        var ran = new ArrayList<Long>();
+        long deadline = Duration.ofHours(24).toNanos();
+        Runnable late = () -> ran.add(sut.nanoTime());
+        sut.schedule(Duration.ofHours(12), () -> sut.scheduleAt(deadline, late));
+
+        // Act
+        sut.advance(Duration.ofHours(24));
+
+        // Assert
+        assertThat(ran).containsExactly(deadline);
+        assertThat(sut.pendingTaskCount()).isZero();
+    }
+
+    @Test
+    void a_deadline_that_the_clock_has_passed_comes_at_the_time_now() {
+        // Arrange
+        var sut = new ManualTimerScheduler();
+        var ran = new ArrayList<Long>();
+        sut.advance(Duration.ofHours(2));
+
+        // Act
+        sut.scheduleAt(Duration.ofHours(1).toNanos(), () -> ran.add(sut.nanoTime()));
+        sut.advance(Duration.ZERO);
+
+        // Assert: the clock does not run back to the deadline.
+        assertThat(ran).containsExactly(Duration.ofHours(2).toNanos());
+        assertThat(sut.nanoTime()).isEqualTo(Duration.ofHours(2).toNanos());
+    }
+
+    @Test
+    void a_deadline_beyond_what_the_clock_can_reach_is_refused() {
+        // Arrange: a deadline worked out by an addition that wrapped around.
+        var sut = new ManualTimerScheduler();
+        sut.advance(Duration.ofNanos(1));
+        long wrapped = sut.nanoTime() + Long.MAX_VALUE;
+
+        // Act & Assert
+        assertThatThrownBy(() -> sut.scheduleAt(wrapped, () -> { }))
+                .isInstanceOf(ArithmeticException.class);
+        assertThat(sut.pendingTaskCount()).isZero();
+    }
 }

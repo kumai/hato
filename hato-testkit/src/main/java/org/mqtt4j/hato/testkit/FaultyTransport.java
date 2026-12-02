@@ -16,14 +16,20 @@ import static java.util.Objects.requireNonNull;
 
 /// A wrapper that adds ordered receive delays, send delays, and disconnection to a transport.
 /// Neither direction is delayed until a delay is set. The scheduler measures the delays, so
-/// with [ManualTimerScheduler], delayed data moves on when the test advances it. Use a long
-/// delay in either direction to simulate stopped traffic. A delay must fit in nanoseconds, and
-/// the scheduler must accept the resulting deadline. At most one send is outstanding; admission
-/// retains its array until [onSent][Transport.Listener#onSent(long)] or the final
-/// [onClosed][Transport.Listener#onClosed(Throwable)]. The input that a receive delay holds back
-/// is bounded: beyond the bound, the wrapper ends the connection with [MqttCapacityException], so
-/// a long delay on a connection whose peer keeps sending can end it before the client's own
-/// deadlines. The wrapper owns and closes the delegate, but borrows the scheduler.
+/// with [ManualTimerScheduler], delayed data moves on when the test advances it. A delay counts
+/// from when the wrapper takes the data in. With [ManualTimerScheduler], that holds however the
+/// test moves the clock while the wrapper sets the data's timer: an advance that reaches the
+/// deadline moves the data on, and data whose deadline an advance has already passed moves on at
+/// once. Another scheduler counts what is left of the delay from when the wrapper sets the
+/// timer, and only data whose deadline has passed by then moves on at once.
+/// Use a long delay in either direction to simulate stopped traffic. A delay must fit in
+/// nanoseconds, and the scheduler must accept the resulting deadline. At most one send is
+/// outstanding; admission retains its array until [onSent][Transport.Listener#onSent(long)] or
+/// the final [onClosed][Transport.Listener#onClosed(Throwable)]. The input that a receive delay
+/// holds back is bounded: beyond the bound, the wrapper ends the connection with
+/// [MqttCapacityException], so a long delay on a connection whose peer keeps sending can end it
+/// before the client's own deadlines. The wrapper owns and closes the delegate, but borrows the
+/// scheduler.
 public final class FaultyTransport implements Transport {
 
     private static final int RECEIVE_CHUNK_LIMIT = 256;
@@ -33,6 +39,7 @@ public final class FaultyTransport implements Transport {
 
     private final Transport delegate;
     private final TimerScheduler scheduler;
+    private final Runnable beforeTimer;
     private final ArrayDeque<Incoming> incoming = new ArrayDeque<>();
 
     private @Nullable Listener listener;
@@ -57,8 +64,15 @@ public final class FaultyTransport implements Transport {
     /// @param scheduler
     ///   the scheduler of the delays, which the wrapper borrows
     public FaultyTransport(Transport delegate, TimerScheduler scheduler) {
+        this(delegate, scheduler, () -> { });
+    }
+
+    // For the tests of the wrapper itself: `beforeTimer` runs each time that the wrapper is about
+    // to register a timer, after it has read the clock for the delay of a relative timer.
+    FaultyTransport(Transport delegate, TimerScheduler scheduler, Runnable beforeTimer) {
         this.delegate = requireNonNull(delegate, "delegate");
         this.scheduler = requireNonNull(scheduler, "scheduler");
+        this.beforeTimer = beforeTimer;
     }
 
     /// Changes the delay of subsequently received chunks. Earlier chunks keep their deadlines;
@@ -270,25 +284,42 @@ public final class FaultyTransport implements Transport {
     }
 
     private void scheduleReceive(Alarm next, long deadline) {
-        TimerScheduler.Cancellable cancellation = scheduler.schedule(
-                Duration.ofNanos(Math.max(0, deadline - scheduler.nanoTime())),
-                () -> {
-                    synchronized (this) {
-                        if (alarm != next) {
-                            return;
-                        }
-                        alarm = null;
-                    }
-                    drain();
+        Runnable ring = () -> {
+            synchronized (this) {
+                if (alarm != next) {
+                    return;
                 }
-        );
+                alarm = null;
+            }
+            drain();
+        };
+        TimerScheduler.Cancellable cancellation = setTimer(deadline, ring);
         synchronized (this) {
             next.cancellation = cancellation;
-            if (alarm == next) {
+            if (alarm == next && deadline - scheduler.nanoTime() > 0) {
                 return;
             }
         }
         cancel(next);
+        // The alarm has rung or given way, or the clock reached the deadline while the timer was
+        // being set, as when a test restores the transport meanwhile. A timer that the clock has
+        // passed may wait for the next advance, so an alarm still waiting rings now, once.
+        ring.run();
+    }
+
+    // Sets a timer that runs `task` once the scheduler's clock reaches `deadline`. A manual clock
+    // takes the deadline itself, so that a test that moves the clock meanwhile, even part of the
+    // way, does not shift the timer. Any other scheduler takes what is left of the deadline,
+    // which a clock that moves while the timer is being set makes too long; the callers set
+    // things right only for a deadline that the clock has passed.
+    private TimerScheduler.Cancellable setTimer(long deadline, Runnable task) {
+        if (scheduler instanceof ManualTimerScheduler manual) {
+            beforeTimer.run();
+            return manual.scheduleAt(deadline, task);
+        }
+        var delay = Duration.ofNanos(Math.max(0, deadline - scheduler.nanoTime()));
+        beforeTimer.run();
+        return scheduler.schedule(delay, task);
     }
 
     @Override
@@ -313,25 +344,12 @@ public final class FaultyTransport implements Transport {
         if (!delayed) {
             return forward(pending);
         }
+        TimerScheduler.Cancellable cancellation;
         try {
-            TimerScheduler.Cancellable cancellation = scheduler.schedule(
-                    Duration.ofNanos(Math.max(0, pending.deadline - scheduler.nanoTime())),
-                    () -> {
-                        try {
-                            forward(pending);
-                        } catch (Throwable failure) {
-                            disconnect(failure);
-                        }
-                    }
+            cancellation = setTimer(
+                    pending.deadline,
+                    () -> forwardLate(pending)
             );
-            synchronized (this) {
-                pending.alarm.cancellation = cancellation;
-                if (outgoing == pending && !pending.forwarded && ended == null && !closing) {
-                    return SendResult.ACCEPTED;
-                }
-            }
-            cancel(pending.alarm);
-            return SendResult.ACCEPTED;
         } catch (RuntimeException | Error failure) {
             synchronized (this) {
                 if (outgoing == pending) {
@@ -339,6 +357,43 @@ public final class FaultyTransport implements Transport {
                 }
             }
             throw failure;
+        }
+        try {
+            synchronized (this) {
+                pending.alarm.cancellation = cancellation;
+                try {
+                    if (outgoing == pending && !pending.forwarded && ended == null && !closing
+                            && pending.deadline - scheduler.nanoTime() > 0) {
+                        return SendResult.ACCEPTED;
+                    }
+                } catch (RuntimeException | Error failure) {
+                    // The clock is read last, only for a send still waiting. The send is given up
+                    // before the monitor goes, so that a timer that has started already finds no
+                    // send to forward once this call reports the failure.
+                    outgoing = null;
+                    throw failure;
+                }
+            }
+        } catch (RuntimeException | Error failure) {
+            // The timer would keep the send's bytes until its deadline, even after close, which
+            // no longer finds the send.
+            cancel(pending.alarm);
+            throw failure;
+        }
+        cancel(pending.alarm);
+        // The send has gone or been given up, or the clock reached its deadline while the timer
+        // was being set, as when a test restores the transport meanwhile. A timer that the clock
+        // has passed may wait for the next advance, so a send still waiting goes now, once.
+        forwardLate(pending);
+        return SendResult.ACCEPTED;
+    }
+
+    // Forwards a delayed send once its deadline has come, unless it has gone or been given up.
+    private void forwardLate(Outgoing pending) {
+        try {
+            forward(pending);
+        } catch (Throwable failure) {
+            disconnect(failure);
         }
     }
 
