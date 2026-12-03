@@ -632,29 +632,45 @@ class FaultyTransportTest {
         }
     }
 
-    @Test
-    void a_scheduler_failure_after_the_timer_wrote_the_send_ends_the_connection()
-            throws Exception {
-        // Arrange: a scheduler that runs a timer at once and fails afterwards.
+    @ParameterizedTest(name = "fail on clock read = {0}, complete inline = {1}")
+    @CsvSource({"false, false", "false, true", "true, false", "true, true"})
+    void a_scheduler_failure_after_the_timer_wrote_the_send_ends_the_connection(
+            boolean failOnClockRead,
+            boolean completeInline
+    ) throws Exception {
+        // Arrange: the timer runs during registration or on the next clock read.
         var failure = new IllegalStateException("The scheduler failed");
+        var clock = new ManualTimerScheduler();
+        Duration sendDelay = Duration.ofSeconds(1);
         TimerScheduler failing = new TimerScheduler() {
             @Override
             public long nanoTime() {
-                return 0;
+                if (failOnClockRead && clock.pendingTaskCount() > 0) {
+                    clock.advance(sendDelay);
+                    throw failure;
+                }
+                return clock.nanoTime();
             }
 
             @Override
             public Cancellable schedule(Duration delay, Runnable task) {
-                task.run();
+                Cancellable handle = clock.schedule(delay, task);
+                if (failOnClockRead) {
+                    return handle;
+                }
+                clock.advance(delay);
                 throw failure;
             }
         };
         var delegate = new Delegate();
-        delegate.completeInline = true;
+        delegate.completeInline = completeInline;
+        if (!completeInline) {
+            delegate.beforeClose = () -> delegate.listener.join().onSent(1);
+        }
         try (var sut = new FaultyTransport(delegate, failing)) {
             var receiver = new Receiver();
             sut.start(URI.create("mqtt://localhost"), Duration.ofSeconds(1), receiver);
-            sut.sendDelay(Duration.ofSeconds(1));
+            sut.sendDelay(sendDelay);
 
             // Act
             Transport.SendResult result = sut.send(1, new byte[] {42});
@@ -662,8 +678,8 @@ class FaultyTransportTest {
             // Assert: the delegate has taken the bytes, so the send stays accepted.
             assertThat(result).isEqualTo(ACCEPTED);
             assertThat(delegate.sent).extracting(Send::ticket).containsExactly(1L);
-            assertThat(receiver.sent).containsExactly(1L);
             assertThat(receiver.end.get(5, SECONDS)).isSameAs(failure);
+            assertThat(receiver.events).containsExactly("connected", "sent:1", "closed");
         }
     }
 

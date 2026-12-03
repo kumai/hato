@@ -346,27 +346,11 @@ public final class FaultyTransport implements Transport {
         if (!delayed) {
             return forward(pending);
         }
-        TimerScheduler.Cancellable cancellation;
         try {
-            cancellation = setTimer(
+            TimerScheduler.Cancellable cancellation = setTimer(
                     pending.deadline,
                     () -> forwardLate(pending)
             );
-        } catch (RuntimeException | Error failure) {
-            synchronized (this) {
-                if (!pending.forwarded) {
-                    if (outgoing == pending) {
-                        outgoing = null;
-                    }
-                    throw failure;
-                }
-            }
-            // The timer ran before the scheduler failed and handed the send to the delegate, so
-            // the send stays accepted and the failure ends the connection, as after acceptance.
-            disconnect(failure);
-            return SendResult.ACCEPTED;
-        }
-        try {
             synchronized (this) {
                 pending.alarm.cancellation = cancellation;
                 try {
@@ -375,18 +359,22 @@ public final class FaultyTransport implements Transport {
                         return SendResult.ACCEPTED;
                     }
                 } catch (RuntimeException | Error failure) {
-                    // The clock is read last, only for a send still waiting. The send is given up
-                    // before the monitor goes, so that a timer that has started already finds no
-                    // send to forward once this call reports the failure.
-                    outgoing = null;
+                    // The clock may have run the timer inline. Withdraw a still-waiting send
+                    // before a timer on another thread can acquire the monitor.
+                    withdrawIfWaiting(pending);
                     throw failure;
                 }
             }
         } catch (RuntimeException | Error failure) {
-            // The timer would keep the send's bytes until its deadline, even after close, which
-            // no longer finds the send.
+            // Registration may also fail. Once the delegate owns the send, report the failure
+            // through onClosed so that its write can still complete through onSent.
+            boolean withdrawn = withdrawIfWaiting(pending);
             cancel(pending.alarm);
-            throw failure;
+            if (withdrawn) {
+                throw failure;
+            }
+            disconnect(failure);
+            return SendResult.ACCEPTED;
         }
         cancel(pending.alarm);
         // The send has gone or been given up, or the clock reached its deadline while the timer
@@ -394,6 +382,19 @@ public final class FaultyTransport implements Transport {
         // has passed may wait for the next advance, so a send still waiting goes now, once.
         forwardLate(pending);
         return SendResult.ACCEPTED;
+    }
+
+    // Takes `pending` back unless a timer has handed it to the delegate, and says whether it did.
+    // After the clock failure has taken it back inside the monitor, the next call finds the slot
+    // empty and answers the same.
+    private synchronized boolean withdrawIfWaiting(Outgoing pending) {
+        if (pending.forwarded) {
+            return false;
+        }
+        if (outgoing == pending) {
+            outgoing = null;
+        }
+        return true;
     }
 
     // Forwards a delayed send once its deadline has come, unless it has gone or been given up.
