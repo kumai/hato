@@ -5,21 +5,28 @@ import java.net.InetSocketAddress;
 import java.net.URI;
 import java.time.Duration;
 import java.util.Collections;
+import java.util.Objects;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 
 import org.mqtt4j.hato.MqttClient;
 import org.mqtt4j.hato.MqttMessage;
 import org.mqtt4j.hato.MqttVersion;
 import org.mqtt4j.hato.Qos;
+import org.mqtt4j.hato.ReasonCode;
 import org.mqtt4j.hato.ReconnectPolicy;
 import org.mqtt4j.hato.Topic;
 import org.mqtt4j.hato.UserProperty;
 import org.mqtt4j.hato.broker.Authenticator;
 import org.mqtt4j.hato.internal.inproc.InprocBrokers;
 import org.mqtt4j.hato.internal.inproc.InprocLink;
+import org.mqtt4j.hato.internal.protocol.Packet;
+import org.mqtt4j.hato.internal.protocol.PacketCodec;
+import org.mqtt4j.hato.internal.protocol.Properties;
 
 import static java.util.Objects.requireNonNull;
 import static java.util.concurrent.TimeUnit.SECONDS;
@@ -115,5 +122,74 @@ class BrokerInprocConnectionTest {
             assertThatThrownBy(() -> sut.publish(message).get(5, SECONDS))
                     .isInstanceOf(ExecutionException.class);
         }
+    }
+
+    @ParameterizedTest(name = "a packet limit of {0} bytes and a CONNECT limit of {1}")
+    @CsvSource({"1024, 64", "64, 1024"})
+    void an_in_process_connect_above_its_own_limit_ends_the_connection_without_connack(
+            int maxPacketSize,
+            int maxConnectSize
+    ) throws Exception {
+        // Arrange: a CONNECT may have 64 bytes, whichever of the two limits is the smaller, as
+        // over TCP, and a client whose CONNECT has exactly that many.
+        try (BrokerServer sut = BrokerServer.builder()
+                .maxPacketSize(maxPacketSize)
+                .maxConnectSize(maxConnectSize)
+                .start(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0))) {
+            InprocLink accepted = linked(sut.name());
+            accepted.send(connectOf("accepted", 64));
+            InprocLink.Item connAck = await().atMost(Duration.ofSeconds(5))
+                    .until(accepted::receive, Objects::nonNull);
+            assertThat(connAck.packet())
+                    .isEqualTo(new Packet.ConnAck(false, ReasonCode.SUCCESS, Properties.EMPTY));
+            InprocLink refused = linked(sut.name());
+
+            // Act: one byte more.
+            refused.send(connectOf("refused", 65));
+
+            // Assert: the broker ends the link with no packet, as it closes a socket.
+            await().atMost(Duration.ofSeconds(5)).until(refused::brokerEnded);
+            assertThat(refused.receive()).isNull();
+        }
+    }
+
+    // A link to the broker of `name` that the broker has accepted, as a client of the same JVM
+    // has it when it sends its CONNECT.
+    private static InprocLink linked(String name) {
+        var link = new InprocLink();
+        requireNonNull(InprocBrokers.find(name)).connect(link);
+        assertThat(link.awaitAnswer(SECONDS.toNanos(5))).isTrue();
+        return link;
+    }
+
+    // An MQTT 3.1.1 CONNECT of `clientId`, as a client of the same JVM passes it, whose Will's
+    // payload makes it exactly `size` bytes on the wire.
+    private static InprocLink.Item connectOf(String clientId, int size) {
+        PacketCodec codec = PacketCodec.of(MqttVersion.V3_1_1);
+        // Below 128 bytes, the Remaining Length takes one byte, so each byte of the payload adds
+        // one to the CONNECT.
+        int payload = size - codec.size(withWill(clientId, new byte[0]));
+        Packet.Connect connect = withWill(clientId, new byte[payload]);
+        assertThat(codec.size(connect)).isEqualTo(size);
+        return new InprocLink.Item(connect, size);
+    }
+
+    private static Packet.Connect withWill(String clientId, byte[] payload) {
+        return new Packet.Connect(
+                clientId,
+                MqttVersion.V3_1_1,
+                true,
+                0,
+                new Packet.Will(
+                        new Topic("wills/" + clientId),
+                        payload,
+                        Qos.AT_MOST_ONCE,
+                        false,
+                        Properties.EMPTY
+                ),
+                null,
+                null,
+                Properties.EMPTY
+        );
     }
 }

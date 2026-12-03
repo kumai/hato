@@ -126,14 +126,17 @@ class BrokerPacketSizeTest {
         }
     }
 
-    @ParameterizedTest
-    @EnumSource(MqttVersion.class)
-    void a_connect_above_its_own_limit_closes_the_connection_without_connack(MqttVersion version)
-            throws Exception {
-        // Arrange: a CONNECT may have 64 bytes, other packets more. This identifier makes a
-        // CONNECT of exactly 64 bytes.
+    @ParameterizedTest(name = "{0} with a packet limit of {1} bytes and a CONNECT limit of {2}")
+    @CsvSource({"V3_1_1, 1024, 64", "V3_1_1, 64, 1024", "V5, 1024, 64", "V5, 64, 1024"})
+    void a_connect_above_its_own_limit_closes_the_connection_without_connack(
+            MqttVersion version,
+            int maxPacketSize,
+            int maxConnectSize
+    ) throws Exception {
+        // Arrange: a CONNECT may have 64 bytes, whichever of the two limits is the smaller. This
+        // identifier makes a CONNECT of exactly 64 bytes.
         String fitting = "c".repeat(64 - connectSize(version, ""));
-        try (BrokerServer sut = broker(1024, 64);
+        try (BrokerServer sut = broker(maxPacketSize, maxConnectSize);
                 RawSession accepted = RawSession.open(sut.port(), version);
                 RawSession refused = RawSession.open(sut.port(), version)) {
             accepted.send(connectOf(version, fitting));
