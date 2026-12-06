@@ -633,6 +633,18 @@ class DistributionTest {
                 "org.mqtt4j.hato.broker.ConnectedClient",
                 "org.mqtt4j.hato.broker.ConnectedClient$Activity",
                 "org.mqtt4j.hato.broker.ConnectedClient$Subscription",
+                "org.mqtt4j.hato.broker.EnhancedAuthenticator",
+                "org.mqtt4j.hato.broker.EnhancedAuthenticator$Exchange",
+                "org.mqtt4j.hato.broker.EnhancedAuthenticator$InitialStep",
+                "org.mqtt4j.hato.broker.EnhancedAuthenticator$InitialStep$Accepted",
+                "org.mqtt4j.hato.broker.EnhancedAuthenticator$InitialStep$Challenge",
+                "org.mqtt4j.hato.broker.EnhancedAuthenticator$InitialStep$Refused",
+                "org.mqtt4j.hato.broker.EnhancedAuthenticator$Input",
+                "org.mqtt4j.hato.broker.EnhancedAuthenticator$Reauthentication",
+                "org.mqtt4j.hato.broker.EnhancedAuthenticator$RenewalStep",
+                "org.mqtt4j.hato.broker.EnhancedAuthenticator$RenewalStep$Challenge",
+                "org.mqtt4j.hato.broker.EnhancedAuthenticator$RenewalStep$Refused",
+                "org.mqtt4j.hato.broker.EnhancedAuthenticator$RenewalStep$Renewed",
                 "org.mqtt4j.hato.broker.MqttBroker",
                 "org.mqtt4j.hato.broker.MqttBrokerBuilder"
         );
