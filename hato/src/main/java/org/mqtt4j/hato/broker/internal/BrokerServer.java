@@ -1595,6 +1595,11 @@ public final class BrokerServer implements AutoCloseable {
         routing.holdingIndex(whileHeld);
     }
 
+    // How many steps of the enhanced authenticators wait for a thread, for tests.
+    int waitingSteps() {
+        return requireNonNull(routing.initialAuthentications, "threads for the steps").waiting();
+    }
+
     /// What the broker counts, for MqttBroker.stats(). Once the broker has ended, it holds
     /// nothing, whatever its parts have yet to let go of, and its lifetime counts stay.
     public Counts counts() {

@@ -72,6 +72,11 @@ final class AuthenticationSteps {
         pool.remove(step);
     }
 
+    // How many steps wait in the queue.
+    int waiting() {
+        return pool.getQueue().size();
+    }
+
     // Lets the steps that wait and run end, and takes no more.
     void shutdown() {
         pool.shutdown();

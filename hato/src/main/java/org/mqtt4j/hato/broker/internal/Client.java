@@ -26,6 +26,7 @@ import org.mqtt4j.hato.TopicFilter;
 import org.mqtt4j.hato.broker.Authenticator;
 import org.mqtt4j.hato.broker.BrokerListener;
 import org.mqtt4j.hato.broker.BrokerListener.DisconnectReason;
+import org.mqtt4j.hato.broker.EnhancedAuthenticator;
 import org.mqtt4j.hato.internal.log.Log;
 import org.mqtt4j.hato.internal.protocol.IncomingAliases;
 import org.mqtt4j.hato.internal.protocol.Packet;
@@ -147,6 +148,12 @@ final class Client {
     // in memory than on the wire, and the queue has room for as many as may wait.
     private final AtomicReference<@Nullable Waiting> waiting = new AtomicReference<>();
 
+    // The first authentication of the client, whose CONNECT names an Authentication Method, from
+    // the CONNECT until a step accepts the client; null otherwise. A connection that ends before
+    // that goes with it. The selector sets it, and the thread that has the accepting step lets
+    // go of it, and so of the application's exchange.
+    private volatile @Nullable InitialAuthentication authenticating;
+
     Client(Connection connection, Routing routing) {
         this.connection = connection;
         this.routing = routing;
@@ -171,7 +178,14 @@ final class Client {
             done.accept(false);
             return;
         }
-        if (request.properties().find(PropertyId.AUTHENTICATION_METHOD).isPresent()) {
+        // A CONNECT that names an Authentication Method goes to the enhanced authenticator of
+        // that method, below, once it has passed the checks of every CONNECT. The broker has
+        // nothing to say to a method that the application registered no authenticator for.
+        String method = InitialAuthentication.methodOf(request.properties());
+        EnhancedAuthenticator enhanced = (method == null)
+                ? null
+                : settings.enhancedAuthenticators().get(method);
+        if (method != null && enhanced == null) {
             connection.refuse(
                     ReasonCode.BAD_AUTHENTICATION_METHOD,
                     "authentication for client '" + request.clientId() + "'"
@@ -240,27 +254,36 @@ final class Client {
                 id = "hato" + UUID.randomUUID().toString().replace("-", "");
             } while (routing.sessions.containsKey(id));
         }
-        // The CONNACK that would accept the client carries the capabilities that the connection
-        // keeps to, of which none can be left out. A client whose Maximum Packet Size cannot take
-        // it is refused here, before anything touches its session [MQTT-3.1.2-24]; the refusal
-        // goes out only if it fits.
-        if (request.version() == MqttVersion.V5 && sendLimit < Connection.MAX_PACKET_SIZE) {
-            int size = sizeOf(new Packet.ConnAck(
-                    false,
-                    ReasonCode.SUCCESS,
-                    acceptanceV5(request, id, offered, expiry)
-            ));
-            if (size > sendLimit) {
-                connection.refuse(
-                        ReasonCode.IMPLEMENTATION_SPECIFIC_ERROR,
-                        "client '" + request.clientId() + "', whose Maximum Packet Size of "
-                                + sendLimit + " bytes takes no CONNACK of " + size
-                );
-                done.accept(false);
-                return;
-            }
+        // A client whose Maximum Packet Size cannot take the CONNACK that would accept it is
+        // refused here, before anything touches its session.
+        if (!takesConnAck(request, id, offered, expiry, List.of())) {
+            done.accept(false);
+            return;
         }
         clientCertificates = connection.clientCertificates();
+        if (enhanced != null) {
+            var first = new InitialAuthentication(
+                    this,
+                    connection,
+                    routing,
+                    enhanced,
+                    requireNonNull(method),
+                    request,
+                    new ConnectRequest(
+                            request,
+                            id,
+                            connection.remoteAddress(),
+                            connection.overTls(),
+                            clientCertificates
+                    ),
+                    offered,
+                    expiry,
+                    done
+            );
+            authenticating = first;
+            first.begin();
+            return;
+        }
         // The CONNECT names no Authentication Method here. The authenticator decides on it if
         // there is one. Without one, a broker accepts it, unless the application registered
         // enhanced authenticators: such a broker checks its clients, and accepts one that offers
@@ -269,7 +292,7 @@ final class Client {
         if (authenticator != null) {
             authenticate(authenticator, request, id, offered, expiry, done);
         } else if (settings.enhancedAuthenticators().isEmpty() || settings.anonymousAllowed()) {
-            admit(request, id, offered, expiry, done);
+            admit(request, id, offered, expiry, List.of(), done);
         } else {
             connection.refuse(
                     ReasonCode.NOT_AUTHORIZED,
@@ -339,13 +362,25 @@ final class Client {
 
     // Takes the task that is to decide on the client's CONNECT out of the queue of the
     // authentication pool, if it waits there, as the connection stops waiting for the decision.
-    // A task that a thread has taken up already finds the decision too late. Any thread.
+    // A task that a thread has taken up already finds the decision too late. The same goes for
+    // the step of the client's first authentication that waits for a thread. Any thread.
     void letGoOfWaitingConnect() {
         Waiting task = waiting.getAndSet(null);
         ThreadPoolExecutor pool = routing.authentications;
         if (task != null && pool != null) {
             pool.remove(task);
         }
+        InitialAuthentication first = authenticating;
+        if (first != null) {
+            first.letGo();
+        }
+    }
+
+    // Takes `packet`, which the client sent in answer to an AUTH of its first authentication.
+    // Runs on the selector, which reads no more from the connection until the authentication
+    // has gone on.
+    void answered(Packet packet) {
+        requireNonNull(authenticating, "a first authentication").answered(packet);
     }
 
     // Runs the authenticator on a thread of the authentication pool and acts on its decision.
@@ -407,21 +442,8 @@ final class Client {
             return;
         }
         switch (decision) {
-            case Authenticator.Decision.Accepted accepted -> {
-                Packet.Will will = request.will();
-                if (will != null && !accepted.scope().permitsPublish(will.topic())) {
-                    connection.refuse(
-                            ReasonCode.NOT_AUTHORIZED,
-                            "client '" + id + "' for a Will outside its scope"
-                    );
-                    done.accept(false);
-                } else {
-                    // Set before the acceptance goes to the actor of the session; the hand-off
-                    // publishes it to that actor, which alone handles the client's packets.
-                    scope = accepted.scope();
-                    admit(request, id, offered, expiry, done);
-                }
-            }
+            case Authenticator.Decision.Accepted accepted ->
+                    accept(accepted.scope(), List.of(), request, id, offered, expiry, done);
             case Authenticator.Decision.Refused refused -> {
                 connection.refuse(
                         switch (refused) {
@@ -443,13 +465,81 @@ final class Client {
         }
     }
 
+    // Admits the client `id` within `granted`, as the application accepted it: with the decision
+    // of its authenticator, or with a step of the client's first authentication, whose
+    // `authentication` the CONNACK then carries: the method, and the authentication data of the
+    // step if it has some. A CONNACK that has grown with it beyond the client's Maximum Packet
+    // Size refuses the client, and so does a Will outside the scope; the session of the
+    // identifier is untouched then.
+    void accept(
+            Authenticator.Scope granted,
+            List<Property> authentication,
+            Packet.Connect request,
+            String id,
+            Capabilities offered,
+            long expiry,
+            Consumer<Boolean> done
+    ) {
+        authenticating = null;
+        if (!authentication.isEmpty()
+                && !takesConnAck(request, id, offered, expiry, authentication)) {
+            done.accept(false);
+            return;
+        }
+        Packet.Will will = request.will();
+        if (will != null && !granted.permitsPublish(will.topic())) {
+            connection.refuse(
+                    ReasonCode.NOT_AUTHORIZED,
+                    "client '" + id + "' for a Will outside its scope"
+            );
+            done.accept(false);
+            return;
+        }
+        // Set before the acceptance goes to the actor of the session; the hand-off publishes
+        // it to that actor, which alone handles the client's packets.
+        scope = granted;
+        admit(request, id, offered, expiry, authentication, done);
+    }
+
+    // Whether the client's Maximum Packet Size takes the CONNACK that would accept the client
+    // `id`, which tells it `authentication` of its enhanced authentication. The CONNACK carries
+    // the capabilities that the connection keeps to, of which none can be left out. A client
+    // that cannot take it is refused here [MQTT-3.1.2-24]; the refusal goes out only if it fits.
+    private boolean takesConnAck(
+            Packet.Connect request,
+            String id,
+            Capabilities offered,
+            long expiry,
+            List<Property> authentication
+    ) {
+        if (request.version() != MqttVersion.V5 || sendLimit >= Connection.MAX_PACKET_SIZE) {
+            return true;
+        }
+        int size = sizeOf(new Packet.ConnAck(
+                false,
+                ReasonCode.SUCCESS,
+                acceptanceV5(request, id, offered, expiry, authentication)
+        ));
+        if (size <= sendLimit) {
+            return true;
+        }
+        connection.refuse(
+                ReasonCode.IMPLEMENTATION_SPECIFIC_ERROR,
+                "client '" + request.clientId() + "', whose Maximum Packet Size of "
+                        + sendLimit + " bytes takes no CONNACK of " + size
+        );
+        return false;
+    }
+
     // Has the actor of the client `id` accept the connection, once the CONNECT has passed every
-    // check and decision.
+    // check and decision. The CONNACK carries `authentication`, which is empty for a client that
+    // named no method; the client keeps none of it once the CONNACK is made.
     private void admit(
             Packet.Connect request,
             String id,
             Capabilities offered,
             long expiry,
+            List<Property> authentication,
             Consumer<Boolean> done
     ) {
         // Inline expiry or a scheduling failure must happen before taking over a peer.
@@ -462,7 +552,7 @@ final class Client {
             done.accept(false);
             return;
         }
-        var acceptance = new Acceptance(request, id, offered, expiry);
+        var acceptance = new Acceptance(request, id, offered, expiry, authentication);
         acceptance.post(Session.ELSEWHERE);
         acceptance.accepted.thenAccept(accepted -> {
             if (!accepted) {
@@ -490,7 +580,8 @@ final class Client {
             Packet.Connect request,
             String id,
             Capabilities offered,
-            long expiry
+            long expiry,
+            List<Property> authentication
     ) {
         if (connection.isEnded()) {
             actor.leaveIfUnused();
@@ -604,7 +695,7 @@ final class Client {
             }
             Properties properties = switch (request.version()) {
                 case V3_1_1 -> Properties.EMPTY;
-                case V5 -> acceptanceV5(request, id, offered, expiry);
+                case V5 -> acceptanceV5(request, id, offered, expiry, authentication);
             };
             var connAck = new Packet.ConnAck(present, ReasonCode.SUCCESS, properties);
             settings.beforeAttach().accept(id);
@@ -661,12 +752,14 @@ final class Client {
     // session that outlives its connection by `expiry` seconds. A client that asked for longer
     // learns the interval that the broker uses instead (MQTT 5.0 section 3.2.2.3.2). It announces
     // the capabilities that differ from what a client assumes without them, and only MQTT 5.0
-    // can tell a client the identifier assigned to it.
+    // can tell a client the identifier assigned to it. `authentication` is what it tells the
+    // client of its enhanced authentication, nothing for a client that named no method.
     private static Properties acceptanceV5(
             Packet.Connect request,
             String id,
             Capabilities offered,
-            long expiry
+            long expiry,
+            List<Property> authentication
     ) {
         var entries = new ArrayList<Property>();
         if (expiry != requestedExpiry(request)) {
@@ -713,6 +806,7 @@ final class Client {
         if (request.clientId().isEmpty()) {
             entries.add(new Property.StringValue(PropertyId.ASSIGNED_CLIENT_IDENTIFIER, id));
         }
+        entries.addAll(authentication);
         return new Properties(entries);
     }
 
@@ -1453,6 +1547,8 @@ final class Client {
 
         private final long expiry;
 
+        private final List<Property> authentication;
+
         final CompletableFuture<Boolean> accepted = new CompletableFuture<>();
 
         private @Nullable Session actor;
@@ -1460,11 +1556,18 @@ final class Client {
         // The connection that had the session when this acceptance last waited for its input.
         private @Nullable Connection awaited;
 
-        Acceptance(Packet.Connect request, String id, Capabilities offered, long expiry) {
+        Acceptance(
+                Packet.Connect request,
+                String id,
+                Capabilities offered,
+                long expiry,
+                List<Property> authentication
+        ) {
             this.request = request;
             this.id = id;
             this.offered = offered;
             this.expiry = expiry;
+            this.authentication = authentication;
         }
 
         // Posts the acceptance to the actor that serves the identifier now, which may be new.
@@ -1508,7 +1611,7 @@ final class Client {
             }
             boolean result = false;
             try {
-                result = takeOver(current, request, id, offered, expiry);
+                result = takeOver(current, request, id, offered, expiry, authentication);
             } finally {
                 accepted.complete(result);
             }

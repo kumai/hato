@@ -87,7 +87,7 @@ final class MemoryWire implements Wire {
     }
 
     @Override
-    public @Nullable Arrival next(boolean connected, MqttVersion version) {
+    public @Nullable Arrival next(boolean opened, MqttVersion version) {
         InprocLink.Item item = link.take();
         if (item == null) {
             return null;
@@ -98,7 +98,7 @@ final class MemoryWire implements Wire {
                     "Packet of " + item.size() + " bytes exceeds the limit of " + limit
             );
         }
-        if (!connected && !(item.packet() instanceof Packet.Connect)) {
+        if (!opened && !(item.packet() instanceof Packet.Connect)) {
             throw new PacketDecodeException(ReasonCode.PROTOCOL_ERROR, "Expected CONNECT");
         }
         return new Arrival(item.packet(), item.size());

@@ -41,10 +41,12 @@ import org.mqtt4j.hato.internal.protocol.Packet;
 // every CONNECT without an Authentication Method; a decision may take `authenticationTimeout`
 // nanoseconds, and at most `maxAuthentications` run at once, while further CONNECTs wait for one
 // of them to end. `enhancedAuthenticators` holds the application's enhanced authenticators by
-// the Authentication Methods that they are registered for. A broker that has any of them and no
-// authenticator accepts a CONNECT without a method only if `anonymousAllowed`. At most
-// `maxTlsTasks` threads run the delegated tasks of the TLS handshakes, if the broker has a TLS
-// listener (see TlsListener).
+// the Authentication Methods that they are registered for: the one of its method authenticates
+// the client of a CONNECT, in steps of which at most `maxAuthentications` run at once too, apart
+// from the decisions, and for which the CONNECT has `authenticationTimeout` in all. A broker that
+// has any of them and no authenticator accepts a CONNECT without a method only if
+// `anonymousAllowed`. At most `maxTlsTasks` threads run the delegated tasks of the TLS
+// handshakes, if the broker has a TLS listener (see TlsListener).
 //
 // The selector calls `beforeProcess` before handing a packet to its session. It asks
 // `deliveryWriteHeld` before marking the deliveries of a write as sent: while the answer is
