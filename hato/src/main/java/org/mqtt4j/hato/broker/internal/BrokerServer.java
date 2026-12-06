@@ -259,11 +259,13 @@ public final class BrokerServer implements AutoCloseable {
             // The parts whose ends end the broker: the accepting thread, the selectors, the loop
             // of the in-process connections, the actor pool, the two threads that call the
             // listener, if there is one, the pool that calls the authenticator, if there is
-            // one, and the threads of the TLS handshakes, if there is a TLS listener.
+            // one, the threads that call the enhanced authenticators, if there are any, and
+            // the threads of the TLS handshakes, if there is a TLS listener.
             int parts = 3
                     + settings.selectors()
                     + ((settings.listener() == null) ? 0 : 2)
                     + ((settings.authenticator() == null) ? 0 : 1)
+                    + (settings.enhancedAuthenticators().isEmpty() ? 0 : 1)
                     + ((secure == null) ? 0 : 1);
             var termination = new Termination(parts, port);
             routing = new Routing(
@@ -1388,6 +1390,11 @@ public final class BrokerServer implements AutoCloseable {
                 // The decisions that run are the application's code. An interrupt is all that
                 // asks them to return; the broker's end waits until they have.
                 authentications.shutdownNow();
+            }
+            AuthenticationSteps initialAuthentications = routing.initialAuthentications;
+            if (initialAuthentications != null) {
+                // The same goes for the steps of the enhanced authenticators.
+                initialAuthentications.shutdownNow();
             }
             TlsListener listener = tls;
             if (listener != null) {

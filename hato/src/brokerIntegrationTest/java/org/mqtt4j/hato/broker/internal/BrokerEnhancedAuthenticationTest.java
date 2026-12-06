@@ -1,5 +1,6 @@
 package org.mqtt4j.hato.broker.internal;
 
+import java.time.Duration;
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutionException;
@@ -124,6 +125,20 @@ class BrokerEnhancedAuthenticationTest {
             );
             client.expectClosed();
             assertThat(asked).isEmpty();
+        }
+    }
+
+    @Test
+    @SuppressWarnings("try") // The explicit close is what the test is about.
+    void a_broker_whose_enhanced_authenticator_was_never_asked_ends_as_it_closes()
+            throws Exception {
+        try (MqttBroker sut = MqttBroker.builder()
+                .enhancedAuthenticator("TOKEN", neverAsked)
+                .start()) {
+            // Act
+            sut.close();
+            // Assert: what the broker keeps for the enhanced authenticator holds up no end.
+            assertThat(sut.terminated()).succeedsWithin(Duration.ofSeconds(5));
         }
     }
 

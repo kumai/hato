@@ -156,6 +156,12 @@ final class Routing {
     // that has had no decision for a while ends.
     final @Nullable ThreadPoolExecutor authentications;
 
+    // Runs the steps of the first authentications of the clients that connect with an
+    // Authentication Method, if the application registered an enhanced authenticator: as many at
+    // once as decisions, on threads apart from those of the decisions, so that neither waits for
+    // the other.
+    final @Nullable AuthenticationSteps initialAuthentications;
+
     // Where the selectors, the actor pool, and the listener's threads report their ends.
     final Termination termination;
 
@@ -235,6 +241,13 @@ final class Routing {
                         port,
                         termination
                 );
+        initialAuthentications = settings.enhancedAuthenticators().isEmpty()
+                ? null
+                : new AuthenticationSteps(
+                        settings.maxAuthentications(),
+                        "hato-broker-" + port + "-enhanced-auth-",
+                        termination
+                );
         capabilities = settings.capabilities().withPacketSizeWithin(settings.maxPacketSize());
         reactors = new Reactor[settings.selectors()];
         inproc = new InprocLoop(this, stopBroker);
@@ -283,6 +296,9 @@ final class Routing {
             actors.shutdown();
             if (authentications != null) {
                 authentications.shutdown();
+            }
+            if (initialAuthentications != null) {
+                initialAuthentications.shutdown();
             }
             throw failure;
         }
