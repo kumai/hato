@@ -261,11 +261,21 @@ final class Client {
             }
         }
         clientCertificates = connection.clientCertificates();
+        // The CONNECT names no Authentication Method here. The authenticator decides on it if
+        // there is one. Without one, a broker accepts it, unless the application registered
+        // enhanced authenticators: such a broker checks its clients, and accepts one that offers
+        // nothing to check only where the application allowed anonymous clients.
         Authenticator authenticator = settings.authenticator();
-        if (authenticator == null) {
+        if (authenticator != null) {
+            authenticate(authenticator, request, id, offered, expiry, done);
+        } else if (settings.enhancedAuthenticators().isEmpty() || settings.anonymousAllowed()) {
             admit(request, id, offered, expiry, done);
         } else {
-            authenticate(authenticator, request, id, offered, expiry, done);
+            connection.refuse(
+                    ReasonCode.NOT_AUTHORIZED,
+                    "client '" + id + "', which names no authentication method"
+            );
+            done.accept(false);
         }
     }
 

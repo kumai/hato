@@ -10,8 +10,9 @@ import static java.util.Objects.requireNonNull;
 /// Authenticates the clients that connect with one Authentication Method of MQTT 5.0, in an
 /// exchange of authentication data with the client that takes as many steps as the method needs
 /// (enhanced authentication, MQTT 5.0 section 4.12). The application registers one for each
-/// method that its clients use; the [Authenticator], if the broker has one, goes on deciding on
-/// the clients that connect without a method.
+/// method that its clients use, with
+/// [MqttBrokerBuilder#enhancedAuthenticator(String, EnhancedAuthenticator)]; the [Authenticator],
+/// if the broker has one, goes on deciding on the clients that connect without a method.
 ///
 /// For each CONNECT that names its method, the broker calls [#begin(Authenticator.Request)]
 /// once, and then [Exchange#next(Input)] of the exchange that it returned once for each

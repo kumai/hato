@@ -14,6 +14,8 @@ import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
+import org.mqtt4j.hato.broker.EnhancedAuthenticator.InitialStep;
+
 import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
@@ -156,6 +158,31 @@ class MqttBrokerBuilderTest {
                 .listenTls(new InetSocketAddress(0), initializedContext());
         // Act & Assert
         assertThatThrownBy(sut::start).isInstanceOf(IllegalArgumentException.class);
+    }
+
+    // An empty Authentication Method, and methods that the broker takes from no CONNECT.
+    static Stream<Arguments> unusableMethods() {
+        return Stream.of(
+                Arguments.of("an empty method", ""),
+                Arguments.of("a method with an unpaired surrogate", "TOKEN" + (char) 0xD83D),
+                Arguments.of("a method of 65536 bytes", "A".repeat(65_536)),
+                Arguments.of("a method with a control character", "TOKEN" + (char) 0x0A),
+                Arguments.of("a method with a noncharacter", "TOKEN" + (char) 0xFFFF)
+        );
+    }
+
+    @ParameterizedTest(name = "rejects {0}")
+    @MethodSource("unusableMethods")
+    void rejects_an_enhanced_authenticator_for_an_empty_or_unusable_method_at_once(
+            String description,
+            String method
+    ) {
+        // Arrange
+        MqttBrokerBuilder sut = MqttBroker.builder();
+        EnhancedAuthenticator authenticator = _ -> _ -> InitialStep.refuseNotAuthorized();
+        // Act & Assert
+        assertThatThrownBy(() -> sut.enhancedAuthenticator(method, authenticator))
+                .isInstanceOf(IllegalArgumentException.class);
     }
 
     @ParameterizedTest

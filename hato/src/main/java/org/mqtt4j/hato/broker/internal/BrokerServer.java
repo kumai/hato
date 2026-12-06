@@ -11,7 +11,9 @@ import java.nio.channels.ServerSocketChannel;
 import java.nio.channels.SocketChannel;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
@@ -32,6 +34,7 @@ import org.mqtt4j.hato.ReasonCode;
 import org.mqtt4j.hato.Topic;
 import org.mqtt4j.hato.broker.Authenticator;
 import org.mqtt4j.hato.broker.BrokerListener;
+import org.mqtt4j.hato.broker.EnhancedAuthenticator;
 import org.mqtt4j.hato.broker.MqttBroker;
 import org.mqtt4j.hato.internal.concurrent.Timer;
 import org.mqtt4j.hato.internal.concurrent.TimerService;
@@ -414,6 +417,11 @@ public final class BrokerServer implements AutoCloseable {
 
         private @Nullable Authenticator authenticator;
 
+        // The application's enhanced authenticators by their Authentication Methods.
+        private final Map<String, EnhancedAuthenticator> enhancedAuthenticators = new HashMap<>();
+
+        private boolean anonymousAllowed;
+
         private Duration authenticationTimeout = AUTHENTICATION_TIMEOUT;
 
         private int maxAuthentications = MAX_AUTHENTICATIONS;
@@ -595,6 +603,24 @@ public final class BrokerServer implements AutoCloseable {
 
         public Builder authenticator(Authenticator value) {
             authenticator = requireNonNull(value, "authenticator must not be null");
+            return this;
+        }
+
+        /// Has `value` authenticate the clients whose CONNECT names the Authentication Method
+        /// `method`, in place of the enhanced authenticator that the method had, if it had one.
+        public Builder enhancedAuthenticator(String method, EnhancedAuthenticator value) {
+            enhancedAuthenticators.put(
+                    requireNonNull(method, "method must not be null"),
+                    requireNonNull(value, "enhancedAuthenticator must not be null")
+            );
+            return this;
+        }
+
+        /// Lets a broker that has enhanced authenticators and no authenticator accept the
+        /// clients whose CONNECT names no Authentication Method. Any other broker accepts or
+        /// decides on them as it does without this.
+        public Builder allowAnonymous() {
+            anonymousAllowed = true;
             return this;
         }
 
@@ -782,6 +808,9 @@ public final class BrokerServer implements AutoCloseable {
                     listener,
                     recordActivity,
                     authenticator,
+                    // Each broker keeps the authenticators that the builder had as it started.
+                    Map.copyOf(enhancedAuthenticators),
+                    anonymousAllowed,
                     authenticationTimeout.toNanos(),
                     maxAuthentications,
                     maxTlsTasks,

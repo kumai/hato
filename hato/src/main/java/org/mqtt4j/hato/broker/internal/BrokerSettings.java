@@ -1,6 +1,7 @@
 package org.mqtt4j.hato.broker.internal;
 
 import java.io.IOException;
+import java.util.Map;
 import java.util.function.Consumer;
 import java.util.function.Predicate;
 
@@ -8,6 +9,7 @@ import org.jspecify.annotations.Nullable;
 
 import org.mqtt4j.hato.broker.Authenticator;
 import org.mqtt4j.hato.broker.BrokerListener;
+import org.mqtt4j.hato.broker.EnhancedAuthenticator;
 import org.mqtt4j.hato.internal.concurrent.Timer;
 import org.mqtt4j.hato.internal.protocol.Packet;
 
@@ -36,8 +38,11 @@ import org.mqtt4j.hato.internal.protocol.Packet;
 // from a session (see Notices). `recordsActivity` has each connection record what its client
 // does there, for the application's list of clients (see ClientActivity); without it, the
 // connections record nothing for it. The application's authenticator, if there is one, decides on
-// every CONNECT; a decision may take `authenticationTimeout` nanoseconds, and at most
-// `maxAuthentications` run at once, while further CONNECTs wait for one of them to end. At most
+// every CONNECT without an Authentication Method; a decision may take `authenticationTimeout`
+// nanoseconds, and at most `maxAuthentications` run at once, while further CONNECTs wait for one
+// of them to end. `enhancedAuthenticators` holds the application's enhanced authenticators by
+// the Authentication Methods that they are registered for. A broker that has any of them and no
+// authenticator accepts a CONNECT without a method only if `anonymousAllowed`. At most
 // `maxTlsTasks` threads run the delegated tasks of the TLS handshakes, if the broker has a TLS
 // listener (see TlsListener).
 //
@@ -100,6 +105,8 @@ record BrokerSettings(
         @Nullable BrokerListener listener,
         boolean recordsActivity,
         @Nullable Authenticator authenticator,
+        Map<String, EnhancedAuthenticator> enhancedAuthenticators,
+        boolean anonymousAllowed,
         long authenticationTimeout,
         int maxAuthentications,
         int maxTlsTasks,

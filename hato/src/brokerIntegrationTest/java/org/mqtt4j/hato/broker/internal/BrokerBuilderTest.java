@@ -11,6 +11,7 @@ import org.mqtt4j.hato.MqttVersion;
 import org.mqtt4j.hato.ReasonCode;
 import org.mqtt4j.hato.broker.Authenticator;
 import org.mqtt4j.hato.broker.BrokerListener;
+import org.mqtt4j.hato.broker.EnhancedAuthenticator.InitialStep;
 import org.mqtt4j.hato.broker.MqttBroker;
 import org.mqtt4j.hato.broker.MqttBrokerBuilder;
 import org.mqtt4j.hato.internal.protocol.Packet;
@@ -237,6 +238,21 @@ class BrokerBuilderTest {
                 .start();
                 RawSession client = connected(sut.port(), "client")) {
             client.ping();
+        }
+    }
+
+    @Test
+    void listens_beyond_loopback_with_an_enhanced_authenticator() throws Exception {
+        try (MqttBroker sut = MqttBroker.builder()
+                .listen(new InetSocketAddress(0))
+                .enhancedAuthenticator("TOKEN", _ -> _ -> InitialStep.refuseNotAuthorized())
+                .start();
+                RawSession client = RawSession.open(sut.port(), MqttVersion.V5)) {
+            // Act
+            client.send(connectV5("client", true, 0, 0));
+            // Assert: it listens, and lets in no client that gives it nothing to check.
+            assertThat(client.expect(Packet.ConnAck.class).reasonCode())
+                    .isEqualTo(ReasonCode.NOT_AUTHORIZED);
         }
     }
 
