@@ -112,8 +112,8 @@ final class SessionCore {
 
         /// Closes the current connection, which the attempt gave up and whose DISCONNECT is
         /// written, while its end still reaches the core through [SessionCore#failed] once its
-        /// transport has closed. A transport that closes gracefully does so after the broker
-        /// has closed the connection too.
+        /// transport has closed. A transport that closes gracefully first leaves the broker
+        /// some time to close the connection too.
         void finishConnection();
 
         void connectionRequested(boolean requested);
@@ -1059,18 +1059,22 @@ final class SessionCore {
                 end(violation, EndReason.CONNECTION_FAILURE);
                 return;
             }
-            MqttConnectException refusal = current.sessionRefusal;
-            // Unless a disconnect() was requested meanwhile, the attempt goes on once the broker
-            // has closed this connection too. A broker that took the next connection's CONNECT
-            // before this DISCONNECT would end this connection as taken over and publish its
-            // Will; one that sees it closed has handled the DISCONNECT. The DISCONNECT deadline
-            // still bounds the wait.
-            if (current.abandoned && refusal == null && state == State.CONNECTING) {
+            // Only a connection that the attempt gave up has its DISCONNECT written with a
+            // refusal, or while the client still connects. The attempt goes on, or fails with
+            // that refusal, once the transport has closed the connection, which leaves the
+            // broker the time that the transport allows it to close the connection first. A
+            // broker that took the next connection's CONNECT before this DISCONNECT would end
+            // this connection as taken over and publish its Will. The wait makes that less
+            // likely and cannot rule it out: the end of the transport does not tell that the
+            // broker has handled the DISCONNECT. The DISCONNECT deadline still bounds the
+            // wait. Without a refusal, a disconnect() requested meanwhile ends the connection
+            // now, as it does any other.
+            if (current.sessionRefusal != null || state == State.CONNECTING) {
                 current.closing = true;
                 port.finishConnection();
                 return;
             }
-            disconnectWritten(refusal);
+            disconnectWritten(null);
         }
     }
 
@@ -1302,8 +1306,9 @@ final class SessionCore {
     }
 
     /// Gives up the attempt's connection after its successful CONNACK, closing it with
-    /// DISCONNECT so that the broker discards its Will. Without `refusal`, the attempt continues
-    /// on its next connection once DISCONNECT is written; with it, the attempt fails then.
+    /// DISCONNECT so that the broker discards its Will. Once the transport has closed the
+    /// connection after that DISCONNECT, the attempt continues on its next connection, or fails
+    /// with `refusal` if there is one.
     private void abandon(@Nullable MqttConnectException refusal) {
         current.abandoned = true;
         current.sessionRefusal = refusal;
@@ -1354,12 +1359,13 @@ final class SessionCore {
         }
         if (current.closing) {
             // The connection that the attempt gave up has ended after its DISCONNECT, or its
-            // DISCONNECT deadline has expired first. The attempt goes on, unless a disconnect()
-            // arrived meanwhile.
-            if (state == State.CONNECTING) {
+            // DISCONNECT deadline has expired first. The attempt fails with its refusal, or
+            // goes on without one unless a disconnect() arrived meanwhile.
+            MqttConnectException refusal = current.sessionRefusal;
+            if (refusal == null && state == State.CONNECTING) {
                 openNextConnection(eventTime);
             } else {
-                disconnectWritten(null);
+                disconnectWritten(refusal);
             }
             return;
         }

@@ -435,7 +435,7 @@ class BrokerSessionReplacementTest {
     }
 
     @Test
-    void a_pending_disconnect_completes_and_stops_retrying_when_the_refusal_is_written() {
+    void a_pending_disconnect_completes_and_stops_retrying_when_the_refused_connection_ends() {
         // Arrange: the policy would retry the refusal without the disconnect.
         SessionCore sut = core(false, true);
         long operation = beginConnect(sut);
@@ -443,9 +443,12 @@ class BrokerSessionReplacementTest {
         long disconnect = operation();
         sut.disconnect(disconnect);
         receive(sut, connAck(true));
+        long refused = port.generation;
 
-        // Act
-        writeDisconnect(sut);
+        // Act & Assert: the disconnect() waits for the broker to close the connection too.
+        sut.sent(refused, port.ticket, 0);
+        assertThat(port.results).doesNotContainKeys(operation, disconnect);
+        sut.failed(refused, brokerClosed());
 
         // Assert
         assertThat(result(operation).failure()).hasMessage(REFUSAL);
@@ -479,16 +482,20 @@ class BrokerSessionReplacementTest {
     }
 
     @Test
-    void a_session_found_again_after_discarding_fails_the_attempt_after_disconnect() {
+    void a_session_found_again_after_discarding_fails_the_attempt_once_the_broker_closes() {
         // Arrange
         SessionCore sut = core(false, false);
         long operation = beginConnect(sut);
         discardBrokerSession(sut);
         receive(sut, connAck(true));
-        assertThat(port.results).doesNotContainKey(operation);
+        long refused = port.generation;
 
-        // Act
-        writeDisconnect(sut);
+        // Act & Assert: the written DISCONNECT leaves the attempt waiting for the broker to
+        // close the connection, as one that goes on does.
+        sut.sent(refused, port.ticket, 0);
+        assertThat(port.finished).last().isEqualTo(refused);
+        assertThat(port.results).doesNotContainKey(operation);
+        sut.failed(refused, brokerClosed());
 
         // Assert
         Throwable failure = assertRefusal(sut, operation, DISCONNECTED);
