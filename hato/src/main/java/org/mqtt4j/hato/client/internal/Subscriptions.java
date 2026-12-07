@@ -341,6 +341,17 @@ final class Subscriptions {
         return local != null && local.removal == null ? local.route : List.of();
     }
 
+    /// Takes no registration for one that the broker holds any longer: a CONNACK without Session
+    /// Present started a session of the broker's, which has none of the client's subscriptions.
+    /// The connection of that CONNACK settles the registry once it is established. A connection
+    /// that never is may leave that session with the broker, and a later one that continues it
+    /// then subscribes every registration again, as after [#restore(List, int)].
+    void sessionStarted() {
+        for (LocalSubscription local : registry.values()) {
+            local.established = false;
+        }
+    }
+
     /// Reconciles the registry with the broker after a successful CONNACK and before the core
     /// announces the connection, so connect() and onConnected already find continued
     /// subscriptions established on it.

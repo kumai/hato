@@ -933,6 +933,13 @@ final class SessionCore {
             } else if (!(packet instanceof Packet.ConnAck ack)) {
                 failed(connection, protocolError("Expected CONNACK"));
             } else {
+                if (ack.reasonCode() == ReasonCode.SUCCESS && !ack.sessionPresent()) {
+                    // The CONNECT started a session of the broker's, which holds none of the
+                    // client's subscriptions, and the broker may keep it even if this
+                    // connection never gets established. A later connection that continues a
+                    // session may so continue that one.
+                    subscriptions.sessionStarted();
+                }
                 switch (establishment.accept(
                         ack,
                         current.step,

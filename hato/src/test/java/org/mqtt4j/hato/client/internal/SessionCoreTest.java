@@ -4684,6 +4684,39 @@ class SessionCoreTest {
     }
 
     @Test
+    void a_session_continued_after_a_connack_that_broke_the_protocol_subscribes_again() {
+        // Arrange: the broker lost the session with the client's subscription, and named a
+        // method, which the client had not announced, in the CONNACK that started another.
+        SessionCore mqtt5 = mqtt5Core(Duration.ofHours(1));
+        mqtt5.connect(attempt(1), 0);
+        mqtt5.opened(1);
+        mqtt5.received(1, connAck(), 0, 0);
+        mqtt5.subscribe(2, subscription("a/#"));
+        var subscribe = (Packet.Subscribe) port.sent.getLast();
+        mqtt5.received(
+                1,
+                new Packet.SubAck(subscribe.packetId(), List.of(ReasonCode.SUCCESS), EMPTY),
+                0,
+                0
+        );
+        mqtt5.failed(1, new IOException("connection lost"));
+        mqtt5.connect(attempt(3), 0);
+        mqtt5.opened(2);
+        mqtt5.received(2, connAck(new Property.StringValue(
+                PropertyId.AUTHENTICATION_METHOD,
+                "SCRAM-SHA-256"
+        )), 0, 0);
+        mqtt5.connect(attempt(4), 0);
+        mqtt5.opened(3);
+
+        // Act: the broker kept the session that it started, and continues it.
+        mqtt5.received(3, new Packet.ConnAck(true, ReasonCode.SUCCESS, EMPTY), 0, 0);
+
+        // Assert
+        assertThat(port.sent).last().isInstanceOf(Packet.Subscribe.class);
+    }
+
+    @Test
     void session_present_in_answer_to_mqtt_5_clean_start_breaks_the_protocol() {
         // Arrange
         SessionCore mqtt5 = mqtt5Core(Duration.ofHours(1));
