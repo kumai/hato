@@ -199,6 +199,10 @@ final class Mailbox {
 
     private boolean pingResponseDue;
 
+    // Whether the reader of the active connection stays stopped until the client establishes
+    // the connection; see stopReading().
+    private boolean readingStopped;
+
     private int controlCount;
 
     private @Nullable Event termination;
@@ -345,6 +349,7 @@ final class Mailbox {
         }
         synchronized (this) {
             if (!readingPaused
+                    || readingStopped
                     || incomingCount + atMostOnceCount > incomingLimit / 4
                     || incomingBytes + atMostOnceBytes > incomingByteLimit / 4) {
                 return false;
@@ -352,6 +357,25 @@ final class Mailbox {
             readingPaused = false;
             return true;
         }
+    }
+
+    /// Has the reader of the active connection stay stopped, whatever the allowances hold, until
+    /// [#readOn()] or the end of the connection: the pacing does not resume it meanwhile. The
+    /// caller stops the reader itself. For a connection that the client has not established yet,
+    /// so no PINGRESP is due on it.
+    synchronized void stopReading() {
+        readingStopped = true;
+    }
+
+    /// Ends [#stopReading()], and returns whether the reader was stopped, and so should resume.
+    /// The pacing starts afresh with the next received packet.
+    synchronized boolean readOn() {
+        if (!readingStopped) {
+            return false;
+        }
+        readingStopped = false;
+        readingPaused = false;
+        return true;
     }
 
     /// Records whether a PINGRESP is due on the active connection, and returns whether a paused
@@ -575,6 +599,7 @@ final class Mailbox {
             activeGeneration = 0;
             // The next connection's transport starts reading unpaused.
             readingPaused = false;
+            readingStopped = false;
             pingResponseDue = false;
         }
         if (termination != null && (generation == 0 || termination.generation() == generation)) {
