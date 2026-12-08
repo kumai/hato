@@ -7,6 +7,7 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -494,6 +495,63 @@ class MqttClientBuilderTest {
         assertThatThrownBy(sut::build)
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("MQTT 3.1.1");
+    }
+
+    @Test
+    void an_mqtt_3_1_1_client_rejects_enhanced_authentication() {
+        // Arrange
+        MqttClientBuilder sut = configuredBuilder()
+                .enhancedAuthentication("SCRAM-SHA-256", () -> Optional::empty);
+
+        // Act & Assert
+        assertThatThrownBy(sut::build)
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("MQTT 3.1.1");
+    }
+
+    @Test
+    void an_mqtt_5_client_takes_enhanced_authentication() {
+        // Arrange: the longest name that an MQTT string holds.
+        MqttClientBuilder sut = mqtt5Builder()
+                .enhancedAuthentication("m".repeat(65_535), () -> Optional::empty);
+
+        // Act & Assert
+        assertThatCode(() -> sut.build().close()).doesNotThrowAnyException();
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"", "bad\0method", "unpaired\uD800", "method\t1", "method\uFFFF"})
+    void an_authentication_method_is_a_name_that_mqtt_can_carry(String method) {
+        // Arrange
+        MqttClientBuilder sut = mqtt5Builder();
+
+        // Act & Assert
+        assertThatThrownBy(() -> sut.enhancedAuthentication(method, () -> Optional::empty))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
+    void an_authentication_method_longer_than_an_mqtt_string_is_rejected() {
+        // Arrange
+        MqttClientBuilder sut = mqtt5Builder();
+
+        // Act & Assert
+        assertThatThrownBy(
+                () -> sut.enhancedAuthentication("m".repeat(65_536), () -> Optional::empty)
+        ).isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
+    @SuppressWarnings("NullAway") // Deliberately violates the setter's non-null contract.
+    void an_enhanced_authentication_and_its_method_cannot_be_null() {
+        // Arrange
+        MqttClientBuilder sut = mqtt5Builder();
+
+        // Act & Assert
+        assertThatThrownBy(() -> sut.enhancedAuthentication(null, () -> Optional::empty))
+                .isInstanceOf(NullPointerException.class);
+        assertThatThrownBy(() -> sut.enhancedAuthentication("SCRAM-SHA-256", null))
+                .isInstanceOf(NullPointerException.class);
     }
 
     @Test

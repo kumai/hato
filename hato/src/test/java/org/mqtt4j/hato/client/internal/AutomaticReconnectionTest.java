@@ -1222,6 +1222,7 @@ class AutomaticReconnectionTest {
                 null,
                 null,
                 null,
+                null,
                 backoff,
                 initialRetry ? RetryRules.DEFAULT.withInitialRetry() : RetryRules.DEFAULT,
                 responseTimeout,

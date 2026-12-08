@@ -1,17 +1,23 @@
 package org.mqtt4j.hato.client.internal;
 
+import java.util.Optional;
 import java.util.function.Supplier;
 
 import org.jspecify.annotations.Nullable;
 
+import org.mqtt4j.hato.EnhancedAuthentication;
 import org.mqtt4j.hato.MqttCredentials;
 import org.mqtt4j.hato.internal.log.Log;
 
 import static java.util.Objects.requireNonNull;
 
-/// Serializes application calls even when an expired supplier ignores interruption.
-/// Only the latest pending attempt is retained; its connection deadline still applies while
-/// an earlier call is blocked. No new worker starts until that call returns.
+/// Makes the calls of the application that a connection attempt waits for: that of its
+/// credentials supplier, and those of its enhanced authentication. One worker makes them one
+/// after the other, so no two of a client run at once.
+///
+/// Serializes application calls even when an expired one ignores interruption.
+/// Only the latest pending call is retained; its attempt's connection deadline still applies
+/// while an earlier call is blocked. No new worker starts until that call returns.
 ///
 /// The latest current result waits here until the actor takes it. Closing drops the result
 /// and every reference to the client, so a call that never returns cannot keep it reachable.
@@ -19,16 +25,37 @@ import static java.util.Objects.requireNonNull;
 /// the client itself.
 final class CredentialsEvaluator implements AutoCloseable {
 
+    /// What a call gave for `attempt`: the `credentials` of the supplier, the authentication
+    /// `data` that the exchange returned, null for none, or the `failure` of the call.
+    /// `authentication` tells which call of the authentication it was, and is null for the
+    /// credentials supplier.
     record Result(
             ConnectionAttempt attempt,
-            @Nullable MqttCredentials value,
+            @Nullable AuthenticationCall authentication,
+            @Nullable MqttCredentials credentials,
+            byte @Nullable [] data,
             @Nullable Throwable failure
+    ) {}
+
+    // A call for `attempt`: `authentication` of its exchange, with the authentication data
+    // `input` of the broker's packet that the call answers, null for none; or the credentials
+    // supplier, without `authentication`.
+    private record Request(
+            ConnectionAttempt attempt,
+            @Nullable AuthenticationCall authentication,
+            byte @Nullable [] input
     ) {}
 
     private static final Log log = Log.of(CredentialsEvaluator.class);
 
+    // The most authentication data that a packet carries.
+    private static final int MAX_DATA_BYTES = 65_535;
+
+    private static final String RETURNED_NULL = "Enhanced authentication returned null";
+
     private final String threadName;
-    private final Supplier<MqttCredentials> supplier;
+    private final @Nullable Supplier<MqttCredentials> supplier;
+    private final @Nullable EnhancedAuthentication authentication;
 
     // Wakes the actor to take the result; null once closed.
     private @Nullable Runnable ready;
@@ -36,39 +63,63 @@ final class CredentialsEvaluator implements AutoCloseable {
     // Called without the monitor once the worker has exited, even after close.
     private final Runnable onIdle;
 
-    private @Nullable ConnectionAttempt requested;
+    private @Nullable Request requested;
 
     // Held here rather than on the worker's stack, so closing also releases it.
-    private @Nullable ConnectionAttempt evaluating;
+    private @Nullable Request evaluating;
+
+    // The application's exchange of the latest attempt, from the call that began it until the
+    // exchange ends: with `accepted`, with a call that fails, or with its attempt.
+    private EnhancedAuthentication.@Nullable Exchange exchange;
 
     private @Nullable Result completed;
 
     private @Nullable Thread worker;
 
+    /// An evaluator of the client's `supplier` and `authentication`, each of which it may not
+    /// have; only the calls of what it has are asked for.
     CredentialsEvaluator(
             String threadName,
-            Supplier<MqttCredentials> supplier,
+            @Nullable Supplier<MqttCredentials> supplier,
+            @Nullable EnhancedAuthentication authentication,
             Runnable ready,
             Runnable onIdle
     ) {
         this.threadName = threadName;
         this.supplier = supplier;
+        this.authentication = authentication;
         this.ready = ready;
         this.onIdle = onIdle;
     }
 
-    synchronized void evaluate(ConnectionAttempt attempt) {
+    /// Asks for the credentials of `attempt`.
+    void evaluate(ConnectionAttempt attempt) {
+        request(new Request(attempt, null, null));
+    }
+
+    /// Asks for `call` of the authentication of `attempt`, with the authentication `data` of
+    /// the broker's packet that the call answers, null for none.
+    void authenticate(ConnectionAttempt attempt, AuthenticationCall call, byte @Nullable [] data) {
+        request(new Request(attempt, call, data));
+    }
+
+    private synchronized void request(Request request) {
         if (ready == null) {
             return;
         }
-        requested = attempt;
+        requested = request;
         if (worker == null) {
             worker = Thread.ofVirtual().name(threadName).start(this::run);
         }
     }
 
+    /// Ends what `attempt` has here as the attempt ends: its exchange, and the call that it
+    /// waits for, if any, which is interrupted and whose result is dropped. A later attempt
+    /// begins only after this.
     synchronized void cancel(ConnectionAttempt attempt) {
-        if (requested == attempt) {
+        exchange = null;
+        Request pending = requested;
+        if (pending != null && pending.attempt == attempt) {
             requested = null;
             if (worker != null) {
                 worker.interrupt();
@@ -88,13 +139,14 @@ final class CredentialsEvaluator implements AutoCloseable {
         ready = null;
         requested = null;
         evaluating = null;
+        exchange = null;
         completed = null;
         if (worker != null) {
             worker.interrupt();
         }
     }
 
-    /// No supplier call is running.
+    /// No call is running.
     synchronized boolean idle() {
         return worker == null;
     }
@@ -110,37 +162,115 @@ final class CredentialsEvaluator implements AutoCloseable {
                 // Interrupt status left by an abandoned call must not reach the next one.
                 boolean _ = Thread.interrupted();
             }
-            MqttCredentials value = null;
-            Throwable failure = null;
-            try {
-                value = requireNonNull(supplier.get(), "Credentials supplier returned null");
-            } catch (Throwable cause) {
-                failure = cause;
-            }
-            complete(value, failure);
+            call();
         }
         onIdle.run();
     }
 
-    /// Keeps the result of a call whose attempt is still requested and wakes the actor. A
-    /// separate frame ends before the next call, so the worker's stack keeps no reference.
-    private void complete(@Nullable MqttCredentials value, @Nullable Throwable failure) {
+    /// Makes the call that the worker took up, and keeps its result if the call is still
+    /// requested. A separate frame ends before the next call, so the worker's stack keeps no
+    /// reference to what a call used.
+    private void call() {
+        Request request;
+        EnhancedAuthentication.Exchange current;
+        synchronized (this) {
+            request = evaluating;
+            current = exchange;
+            // Closed, or its attempt ended, since the worker took it up.
+            if (request == null || requested != request) {
+                evaluating = null;
+                return;
+            }
+        }
+        MqttCredentials credentials = null;
+        EnhancedAuthentication.Exchange begun = null;
+        byte[] data = null;
+        Throwable failure = null;
+        try {
+            switch (request.authentication) {
+                case null -> credentials = requireNonNull(
+                        requireNonNull(supplier).get(),
+                        "Credentials supplier returned null"
+                );
+                case FIRST -> {
+                    begun = requireNonNull(
+                            requireNonNull(authentication).begin(),
+                            "Enhanced authentication began no exchange"
+                    );
+                    // Closed, or its attempt ended, while the exchange began: it gets no call.
+                    if (requested(request)) {
+                        data = data(requireNonNull(begun.first(), RETURNED_NULL).orElse(null));
+                    }
+                }
+                case ANSWER -> {
+                    Optional<byte[]> answer = requireNonNull(current).answer(input(request.input));
+                    data = data(requireNonNull(answer, RETURNED_NULL).orElse(null));
+                }
+                case ACCEPTED -> requireNonNull(current).accepted(input(request.input));
+            }
+        } catch (Throwable cause) {
+            failure = cause;
+        }
+        complete(request, begun, credentials, data, failure);
+    }
+
+    private synchronized boolean requested(Request request) {
+        return requested == request;
+    }
+
+    /// Keeps the result of the call `request`, if it is still requested, and wakes the actor.
+    /// `begun` is the exchange that the call began, which stays for the attempt's later calls
+    /// unless the call failed.
+    private void complete(
+            Request request,
+            EnhancedAuthentication.@Nullable Exchange begun,
+            @Nullable MqttCredentials credentials,
+            byte @Nullable [] data,
+            @Nullable Throwable failure
+    ) {
         Runnable wake;
         synchronized (this) {
-            ConnectionAttempt attempt = evaluating;
             evaluating = null;
-            if (attempt == null || requested != attempt) {
+            if (requested != request) {
                 return;
             }
             requested = null;
-            completed = new Result(attempt, value, failure);
+            if (failure != null || request.authentication == AuthenticationCall.ACCEPTED) {
+                exchange = null;
+            } else if (begun != null) {
+                exchange = begun;
+            }
+            completed = new Result(
+                    request.attempt,
+                    request.authentication,
+                    credentials,
+                    data,
+                    failure
+            );
             wake = requireNonNull(ready);
         }
         try {
             wake.run();
         } catch (Throwable cause) {
             // Keep the single worker; the attempt's deadline reports the lost wake.
-            log.warn("Credentials result notification failed", cause);
+            log.warn("Notification of an application call's result failed", cause);
         }
+    }
+
+    // A copy of the authentication data that a call `returned`, or null for none.
+    private static byte @Nullable [] data(byte @Nullable [] returned) {
+        if (returned == null) {
+            return null;
+        }
+        if (returned.length > MAX_DATA_BYTES) {
+            throw new IllegalArgumentException("Authentication data exceeds 65535 bytes");
+        }
+        return returned.clone();
+    }
+
+    // What the application learns of a packet of the broker's with the authentication `data`,
+    // null for none: a copy of the data each time.
+    private static EnhancedAuthentication.Input input(byte @Nullable [] data) {
+        return data == null ? Optional::empty : () -> Optional.of(data.clone());
     }
 }

@@ -164,7 +164,8 @@ public final class ClientStats {
         /// [Receiving#unrouted()].
         EVENTS,
 
-        /// CONNECT, PINGREQ, or DISCONNECT found no room in the send capacity reserved for them.
+        /// CONNECT, AUTH, PINGREQ, or DISCONNECT found no room in the send capacity reserved
+        /// for them.
         RESERVED_SENDS
     }
 

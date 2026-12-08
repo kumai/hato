@@ -25,6 +25,7 @@ import org.mqtt4j.hato.client.internal.CoreThreads;
 import org.mqtt4j.hato.client.internal.DefaultTimerScheduler;
 import org.mqtt4j.hato.client.internal.InprocTransport;
 import org.mqtt4j.hato.client.internal.MessageProperties;
+import org.mqtt4j.hato.client.internal.RegisteredAuthentication;
 import org.mqtt4j.hato.client.internal.TcpTransport;
 import org.mqtt4j.hato.client.internal.WebSocketTransports;
 import org.mqtt4j.hato.internal.inproc.InprocBrokers;
@@ -124,6 +125,8 @@ public final class MqttClientBuilder {
     private @Nullable Consumer<SSLParameters> sslParameters;
 
     private @Nullable Supplier<MqttCredentials> credentials;
+
+    private @Nullable RegisteredAuthentication authentication;
 
     private @Nullable MqttMessage will;
 
@@ -362,9 +365,9 @@ public final class MqttClientBuilder {
     /// that attempt with [MqttConnectException]. A later attempt evaluates the supplier again.
     /// The supplier is not evaluated during [#build()].
     ///
-    /// The client authenticates only with these credentials and TLS: it does not implement MQTT
-    /// 5.0 enhanced authentication and sends no Authentication Method. A broker that requires
-    /// enhanced authentication refuses the connection. When it refuses with
+    /// Without [#enhancedAuthentication(String, EnhancedAuthentication)], the client
+    /// authenticates only with these credentials and TLS, and sends no Authentication Method. A
+    /// broker that requires enhanced authentication refuses the connection. When it refuses with
     /// [ReasonCode#BAD_AUTHENTICATION_METHOD], the client does not reconnect; when it refuses
     /// with [ReasonCode#NOT_AUTHORIZED], the client reconnects and evaluates the supplier again.
     /// A broker that still sends an AUTH packet, or an Authentication Method in CONNACK, breaks
@@ -376,6 +379,42 @@ public final class MqttClientBuilder {
     ///   this builder
     public MqttClientBuilder credentials(Supplier<MqttCredentials> value) {
         credentials = requireNonNull(value, "credentials");
+        return this;
+    }
+
+    /// Has `value` authenticate the client with the Authentication Method `method` of MQTT 5.0;
+    /// see [EnhancedAuthentication]. A client has one method: a later call replaces the earlier
+    /// one. The default is none. A client may have [#credentials(Supplier)] as well, and then
+    /// evaluates them first; its CONNECT carries both.
+    ///
+    /// A broker that does not know the method refuses the connection with
+    /// [ReasonCode#BAD_AUTHENTICATION_METHOD], after which the client does not reconnect.
+    /// MQTT 3.1.1 has no enhanced authentication, so [#build()] refuses the method together
+    /// with [MqttVersion#V3_1_1].
+    ///
+    /// @param method
+    ///   the Authentication Method: a nonempty MQTT UTF-8 string of at most 65535 bytes, without
+    ///   a control character or a noncharacter (see [MqttPublisher#publish(MqttMessage)])
+    /// @param value
+    ///   what authenticates the client with `method`
+    /// @return
+    ///   this builder
+    /// @throws IllegalArgumentException
+    ///   if `method` is empty, contains U+0000, a control character, a noncharacter, or an
+    ///   unpaired surrogate, or exceeds 65535 bytes in UTF-8
+    public MqttClientBuilder enhancedAuthentication(String method, EnhancedAuthentication value) {
+        requireNonNull(method, "method");
+        requireNonNull(value, "enhancedAuthentication");
+        MqttString.validate(method);
+        if (method.isEmpty()) {
+            throw new IllegalArgumentException("Authentication method must not be empty");
+        }
+        if (MqttString.hasDisallowedCodePoint(method)) {
+            throw new IllegalArgumentException(
+                    "Authentication method contains a control character or a noncharacter"
+            );
+        }
+        authentication = new RegisteredAuthentication(method, value);
         return this;
     }
 
@@ -709,7 +748,7 @@ public final class MqttClientBuilder {
     ///   factory, a persistent session has no explicit client id, a session file has no
     ///   persistent session or no existing directory, the Will's properties exceed 65535 bytes
     ///   with the Will delay, the Will delay is positive without a Will, or MQTT 3.1.1 is chosen
-    ///   with Will properties or a positive Will delay
+    ///   with Will properties, a positive Will delay, or enhanced authentication
     public MqttClient build() {
         URI endpoint = server;
         if (endpoint == null) {
@@ -727,6 +766,9 @@ public final class MqttClientBuilder {
         }
         if (!willDelay.isZero() && will == null) {
             throw new IllegalArgumentException("A Will delay needs a Will");
+        }
+        if (authentication != null && version == MqttVersion.V3_1_1) {
+            throw new IllegalArgumentException("MQTT 3.1.1 cannot carry enhanced authentication");
         }
         // The CONNECT form checks the payload limit here, before the client starts any thread.
         Packet.Will connectWill = (will == null) ? null : connectWill(will);
@@ -794,6 +836,7 @@ public final class MqttClientBuilder {
                     sessionExpiry,
                     file,
                     credentials,
+                    authentication,
                     connectWill,
                     reconnectPolicy.backoff(),
                     reconnectPolicy.rules(),

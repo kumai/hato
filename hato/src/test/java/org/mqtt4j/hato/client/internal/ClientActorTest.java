@@ -9327,6 +9327,7 @@ class ClientActorTest {
                 null,
                 null,
                 null,
+                null,
                 ReconnectBackoff.disabled(),
                 RetryRules.DEFAULT,
                 Duration.ofSeconds(60),

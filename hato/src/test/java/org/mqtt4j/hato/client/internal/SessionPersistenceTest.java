@@ -1232,13 +1232,32 @@ class SessionPersistenceTest {
         }
 
         @Override
-        public void cancelCredentials(ConnectionAttempt attempt) {
+        public void authenticate(
+                ConnectionAttempt attempt,
+                AuthenticationCall call,
+                byte @Nullable [] data
+        ) {
+            throw new AssertionError("The client has no Authentication Method");
+        }
+
+        @Override
+        public void cancelCalls(ConnectionAttempt attempt) {
             cancellations.add(attempt);
         }
 
         @Override
         public void openTransport(long generation, Duration timeout) {
             transportTimeouts.add(timeout);
+        }
+
+        @Override
+        public void stopReading(long generation) {
+            throw new AssertionError("The client has no Authentication Method");
+        }
+
+        @Override
+        public void droppedPublication() {
+            throw new AssertionError("The client has no Authentication Method");
         }
 
         @Override

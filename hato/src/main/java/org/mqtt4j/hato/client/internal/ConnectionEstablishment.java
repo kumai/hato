@@ -2,6 +2,7 @@ package org.mqtt4j.hato.client.internal;
 
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.List;
 import java.util.Optional;
 import java.util.OptionalLong;
 
@@ -15,10 +16,12 @@ import org.mqtt4j.hato.Qos;
 import org.mqtt4j.hato.ReasonCode;
 import org.mqtt4j.hato.internal.log.Log;
 import org.mqtt4j.hato.internal.protocol.Packet;
+import org.mqtt4j.hato.internal.protocol.PacketDecodeException;
 import org.mqtt4j.hato.internal.protocol.Properties;
 import org.mqtt4j.hato.internal.protocol.Property;
 import org.mqtt4j.hato.internal.protocol.PropertyId;
 
+import static java.util.Objects.requireNonNull;
 import static org.mqtt4j.hato.client.internal.SessionCore.protocolError;
 import static org.mqtt4j.hato.internal.protocol.Properties.EMPTY;
 
@@ -108,13 +111,19 @@ final class ConnectionEstablishment {
 
     private final Packet.@Nullable Will will;
 
+    // The Authentication Method with which an MQTT 5.0 client authenticates, which its CONNECT,
+    // every AUTH of the authentication, and the CONNACK that accepts it name
+    // [MQTT-4.12.0-5]; null for a client that authenticates with none.
+    private final @Nullable String authenticationMethod;
+
     ConnectionEstablishment(
             String clientId,
             MqttVersion version,
             Duration keepAlive,
             Duration sessionExpiry,
             int maxPacketSize,
-            Packet.@Nullable Will will
+            Packet.@Nullable Will will,
+            @Nullable String authenticationMethod
     ) {
         this.clientId = clientId;
         this.version = version;
@@ -123,14 +132,18 @@ final class ConnectionEstablishment {
         sessionExpirySeconds = Math.ceilDiv(sessionExpiry.toNanos(), 1_000_000_000L);
         this.maxPacketSize = maxPacketSize;
         this.will = will;
+        this.authenticationMethod = authenticationMethod;
     }
 
     /// The CONNECT of a connection at `step` that sends the attempt's `credentials`, if any.
     /// `sessionEstablished` tells whether this client object has started a session, and an
-    /// MQTT 5.0 CONNECT announces `receiveMaximum`.
+    /// MQTT 5.0 CONNECT announces `receiveMaximum`. The CONNECT of a client with an
+    /// Authentication Method names it and carries `authenticationData`, the data with which
+    /// the attempt's authentication begins, unless that is null.
     Packet.Connect connect(
             Step step,
             @Nullable MqttCredentials credentials,
+            byte @Nullable [] authenticationData,
             boolean sessionEstablished,
             int receiveMaximum
     ) {
@@ -152,7 +165,7 @@ final class ConnectionEstablishment {
                     cleanStart || !sessionEstablished,
                     will,
                     credentials,
-                    connectProperties(receiveMaximum)
+                    connectProperties(receiveMaximum, authenticationData)
             );
         };
     }
@@ -177,8 +190,9 @@ final class ConnectionEstablishment {
 
     /// The MQTT 5.0 CONNECT properties: the expiry of a persistent session, how many QoS 1 and
     /// QoS 2 publications the broker may send before their acknowledgements, the largest packet
-    /// that the client accepts, and how many Topic Aliases the broker may set.
-    private Properties connectProperties(int receiveMaximum) {
+    /// that the client accepts, how many Topic Aliases the broker may set, and what a client
+    /// with an Authentication Method says of its authentication.
+    private Properties connectProperties(int receiveMaximum, byte @Nullable [] authenticationData) {
         var properties = new ArrayList<Property>();
         if (!cleanStart) {
             properties.add(new Property.FourByteValue(
@@ -192,7 +206,52 @@ final class ConnectionEstablishment {
                 PropertyId.TOPIC_ALIAS_MAXIMUM,
                 TOPIC_ALIAS_MAXIMUM
         ));
+        if (authenticationMethod != null) {
+            properties.addAll(authentication(authenticationMethod, authenticationData));
+        }
         return new Properties(properties);
+    }
+
+    /// The AUTH with which the client answers one of the broker's that continues the
+    /// authentication, with the authentication `data` of the answer unless that is null. It
+    /// carries no Reason String and no User Property. Only for a client with an Authentication
+    /// Method.
+    Packet.Auth answer(byte @Nullable [] data) {
+        return new Packet.Auth(
+                ReasonCode.CONTINUE_AUTHENTICATION,
+                new Properties(authentication(requireNonNull(authenticationMethod), data))
+        );
+    }
+
+    /// What breaks the protocol in `auth`, which the broker sent before its CONNACK to a client
+    /// with an Authentication Method, or null if the AUTH continues the authentication of that
+    /// method. An AUTH without a method counts as one of another method.
+    @Nullable PacketDecodeException violationOf(Packet.Auth auth) {
+        String named = text(auth.properties(), PropertyId.AUTHENTICATION_METHOD).orElse(null);
+        if (!requireNonNull(authenticationMethod).equals(named)) {
+            return protocolError("AUTH with another Authentication Method than the CONNECT");
+        }
+        if (auth.reasonCode() != ReasonCode.CONTINUE_AUTHENTICATION) {
+            return protocolError("AUTH that does not continue the authentication");
+        }
+        return null;
+    }
+
+    /// The authentication data that `properties` carry, or null if they carry none.
+    static byte @Nullable [] authenticationData(Properties properties) {
+        return switch (properties.find(PropertyId.AUTHENTICATION_DATA).orElse(null)) {
+            case Property.BinaryValue(var _, var data) -> data;
+            case null, default -> null;
+        };
+    }
+
+    // What a packet of the client's says of its authentication: the method, and `data` unless
+    // that is null.
+    private static List<Property> authentication(String method, byte @Nullable [] data) {
+        var named = new Property.StringValue(PropertyId.AUTHENTICATION_METHOD, method);
+        return data == null
+                ? List.of(named)
+                : List.of(named, new Property.BinaryValue(PropertyId.AUTHENTICATION_DATA, data));
     }
 
     /// What `ack` means for the connection at `step` of attempt number `attempt`.
@@ -256,10 +315,18 @@ final class ConnectionEstablishment {
             return new Outcome.Failed(protocolError("Session Present with Clean Start"));
         }
         Properties properties = ack.properties();
-        // The client announces no Authentication Method, so the broker may send none back
-        // [MQTT-4.12.0-6].
-        if (properties.find(PropertyId.AUTHENTICATION_METHOD).isPresent()) {
+        // The broker names the Authentication Method of the CONNECT [MQTT-4.12.0-5], and none
+        // to a client that announced none [MQTT-4.12.0-6].
+        String named = text(properties, PropertyId.AUTHENTICATION_METHOD).orElse(null);
+        if (authenticationMethod == null && named != null) {
             return new Outcome.Failed(protocolError("Authentication Method in CONNACK"));
+        }
+        if (authenticationMethod != null && !authenticationMethod.equals(named)) {
+            return new Outcome.Failed(protocolError(
+                    named == null
+                            ? "CONNACK without the Authentication Method of the CONNECT"
+                            : "CONNACK with another Authentication Method than the CONNECT"
+            ));
         }
         text(properties, PropertyId.REASON_STRING).ifPresent(reason ->
                 log.debug("CONNACK reason for {}: {}", clientId, reason));

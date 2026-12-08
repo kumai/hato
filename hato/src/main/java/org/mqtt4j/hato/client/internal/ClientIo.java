@@ -158,6 +158,12 @@ final class ClientIo {
     // without copying it first and never modifies.
     private final Function<MqttMessage, byte[]> payloadOf;
 
+    // Whether the client authenticates with an Authentication Method, so that the broker's
+    // packets carry authentication data: the bytes that it receives never reach a log then.
+    // Ceiling: this hides the bytes of every packet that such a client receives, not only those
+    // of the authentication. To show the others, tell them apart once they are framed.
+    private final boolean authenticates;
+
     private final SendQueue.Budget budget;
 
     private final int regularSendLimit;
@@ -215,6 +221,36 @@ final class ClientIo {
             PacketCodec codec,
             Function<MqttMessage, byte[]> payloadOf
     ) {
+        this(
+                endpoint,
+                clientId,
+                maxPacketSize,
+                regularSendLimit,
+                batchByteLimit,
+                factory,
+                cores,
+                events,
+                codec,
+                payloadOf,
+                false
+        );
+    }
+
+    /// An I/O part like that of the other constructor, for a client that authenticates with an
+    /// Authentication Method when `authenticates`.
+    ClientIo(
+            URI endpoint,
+            String clientId,
+            int maxPacketSize,
+            int regularSendLimit,
+            int batchByteLimit,
+            Transport.Factory factory,
+            CoreThreads cores,
+            Events events,
+            PacketCodec codec,
+            Function<MqttMessage, byte[]> payloadOf,
+            boolean authenticates
+    ) {
         this.endpoint = endpoint;
         inProcess = InprocBrokers.SCHEME.equals(endpoint.getScheme());
         this.clientId = clientId;
@@ -223,6 +259,7 @@ final class ClientIo {
         this.events = events;
         this.codec = codec;
         this.payloadOf = payloadOf;
+        this.authenticates = authenticates;
         this.regularSendLimit = regularSendLimit;
         this.batchByteLimit = batchByteLimit;
         budget = new SendQueue.Budget(
@@ -289,7 +326,11 @@ final class ClientIo {
             public void onBytes(byte[] bytes) {
                 try {
                     if (!isClosed(connection)) {
-                        log.trace("Received bytes: {}", bytes);
+                        if (!authenticates) {
+                            log.trace("Received bytes: {}", bytes);
+                        } else if (log.isLoggable(Level.TRACE)) {
+                            log.trace("Received {} bytes (redacted)", bytes.length);
+                        }
                         frames.accept(bytes);
                     }
                 } catch (Throwable failure) {
@@ -302,8 +343,12 @@ final class ClientIo {
                 try {
                     if (!isClosed(connection)) {
                         if (log.isLoggable(Level.TRACE)) {
-                            log.trace("Received bytes: {}",
-                                    Arrays.copyOfRange(buffer, offset, offset + length));
+                            if (authenticates) {
+                                log.trace("Received {} bytes (redacted)", length);
+                            } else {
+                                log.trace("Received bytes: {}",
+                                        Arrays.copyOfRange(buffer, offset, offset + length));
+                            }
                         }
                         // A read that fills the buffer suggests that more waits behind it, so
                         // the actor thread routes what arrived while the reader reads on;
@@ -541,13 +586,15 @@ final class ClientIo {
                 || packet instanceof Packet.PubRel
                 || packet instanceof Packet.PubComp;
         boolean reserved = acknowledgement || packet instanceof Packet.Connect
+                || packet instanceof Packet.Auth
                 || packet instanceof Packet.PingReq
                 || packet instanceof Packet.Disconnect;
         boolean notifyWritten = packet instanceof Packet.PubAck
                 || packet instanceof Packet.PubRec
                 || packet instanceof Packet.PubComp;
-        // CONNECT carries credentials, so its bytes never reach a log.
-        boolean redacted = packet instanceof Packet.Connect;
+        // CONNECT carries credentials, and CONNECT and AUTH carry authentication data, so their
+        // bytes never reach a log.
+        boolean redacted = packet instanceof Packet.Connect || packet instanceof Packet.Auth;
         Outbound outbound = inProcess
                 ? new Outbound(
                         NO_BYTES,

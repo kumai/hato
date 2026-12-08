@@ -1,5 +1,6 @@
 package org.mqtt4j.hato.client.internal;
 
+import java.io.EOFException;
 import java.io.IOException;
 import java.lang.management.ManagementFactory;
 import java.time.Duration;
@@ -32,6 +33,7 @@ import org.junit.jupiter.params.provider.ValueSource;
 import org.mqtt4j.hato.ConnAck;
 import org.mqtt4j.hato.Disconnection;
 import org.mqtt4j.hato.DisconnectionAccess;
+import org.mqtt4j.hato.MqttBrokerDisconnectException;
 import org.mqtt4j.hato.MqttCapacityException;
 import org.mqtt4j.hato.MqttConnectException;
 import org.mqtt4j.hato.MqttConnectionLostException;
@@ -67,9 +69,11 @@ import static org.mqtt4j.hato.client.internal.SessionCore.State.CLOSED;
 import static org.mqtt4j.hato.client.internal.SessionCore.State.CONNECTED;
 import static org.mqtt4j.hato.client.internal.SessionCore.State.CONNECTING;
 import static org.mqtt4j.hato.client.internal.SessionCore.State.DISCONNECTED;
+import static org.mqtt4j.hato.client.internal.SessionCore.State.RECONNECT_WAIT;
 import static org.mqtt4j.hato.client.internal.SessionCore.Timer.CONNECT;
 import static org.mqtt4j.hato.client.internal.SessionCore.Timer.KEEP_ALIVE;
 import static org.mqtt4j.hato.client.internal.SessionCore.Timer.PING;
+import static org.mqtt4j.hato.client.internal.SessionCore.Timer.RECONNECT;
 import static org.mqtt4j.hato.client.internal.SessionCore.Timer.RESPONSE;
 import static org.mqtt4j.hato.client.internal.SessionPersistenceTest.messageWithWireBytes;
 import static org.mqtt4j.hato.internal.protocol.Properties.EMPTY;
@@ -97,6 +101,12 @@ class SessionCoreTest {
     // The time that interleaved chains pass to the core. Only the keep-alive step advances it,
     // so the core never sees time run backwards.
     private long now;
+
+    // The Authentication Method of the cores that authenticate.
+    private static final String METHOD = "SCRAM-SHA-256";
+
+    // The first attempt of a core that authenticates, which the results of its calls name.
+    private final ConnectionAttempt authenticating = attempt(1);
 
     @Test
     void credentials_precede_transport_creation_and_connect_waits_for_the_transport() {
@@ -5187,6 +5197,1229 @@ class SessionCoreTest {
                 .hasCauseInstanceOf(MqttProtocolException.class);
     }
 
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("authenticationData")
+    void an_attempt_gets_its_first_authentication_data_before_it_opens_the_transport(
+            String description,
+            byte @Nullable [] data
+    ) {
+        // Arrange
+        SessionCore sut = authenticatingCore(Duration.ZERO);
+
+        // Act & Assert: like credentials, the first call precedes the transport.
+        sut.connect(authenticating, 0);
+        assertThat(port.calls)
+                .containsExactly(new Call(authenticating, AuthenticationCall.FIRST, null));
+        assertThat(port.transportOpenings).isEmpty();
+        sut.authentication(authenticating, data, null, seconds(10));
+        assertThat(port.transportOpenings)
+                .containsExactly(new TransportOpening(1, Duration.ofSeconds(20)));
+        sut.opened(1);
+
+        // Assert: the CONNECT names the method, and carries the data that there is.
+        assertThat(port.sent).singleElement().isInstanceOfSatisfying(
+                Packet.Connect.class,
+                connect -> assertThat(connect.properties().entries())
+                        .containsAll(authentication(METHOD, data).entries())
+                        .filteredOn(property -> property.id() == PropertyId.AUTHENTICATION_DATA)
+                        .hasSize(data == null ? 0 : 1)
+        );
+    }
+
+    private static Stream<Arguments> authenticationData() {
+        return Stream.of(
+                Arguments.of("no data", null),
+                Arguments.of("data of no bytes", new byte[0]),
+                Arguments.of("data", new byte[] {1, 2})
+        );
+    }
+
+    @Test
+    void credentials_come_before_the_authentication_and_the_connect_carries_both() {
+        // Arrange
+        SessionCore sut = authenticatingCore(Duration.ZERO, true, ReconnectBackoff.disabled());
+        sut.connect(authenticating, 0);
+
+        // Act & Assert
+        assertThat(port.evaluations).containsExactly(authenticating);
+        assertThat(port.calls).isEmpty();
+        sut.credentials(authenticating, MqttCredentials.of("user"), null, seconds(10));
+        assertThat(port.calls)
+                .containsExactly(new Call(authenticating, AuthenticationCall.FIRST, null));
+        assertThat(port.transportOpenings).isEmpty();
+        sut.authentication(authenticating, new byte[] {7}, null, seconds(12));
+        assertThat(port.transportOpenings)
+                .containsExactly(new TransportOpening(1, Duration.ofSeconds(18)));
+        sut.opened(1);
+
+        assertThat(port.sent).singleElement().isInstanceOfSatisfying(
+                Packet.Connect.class,
+                connect -> {
+                    assertThat(connect.username()).isEqualTo("user");
+                    assertThat(connect.properties().entries())
+                            .containsAll(authentication(METHOD, new byte[] {7}).entries());
+                }
+        );
+    }
+
+    @Test
+    void a_failure_of_the_first_call_fails_the_attempt_before_any_transport_opens() {
+        // Arrange
+        SessionCore sut = authenticatingCore(Duration.ZERO);
+        var failure = new IllegalStateException("no token");
+        sut.connect(authenticating, 0);
+
+        // Act
+        sut.authentication(authenticating, null, failure, seconds(1));
+
+        // Assert
+        assertThat(requireNonNull(port.results.get(1L)).failure())
+                .isInstanceOf(MqttConnectException.class)
+                .hasMessage("Enhanced authentication failed")
+                .hasCause(failure);
+        assertThat(port.transportOpenings).isEmpty();
+        assertThat(port.sent).isEmpty();
+        assertThat(sut.state()).isEqualTo(DISCONNECTED);
+    }
+
+    @ParameterizedTest(name = "after {0} s")
+    @ValueSource(longs = {30, 31})
+    void a_first_call_that_returns_after_the_deadline_opens_no_transport(long elapsed) {
+        // Arrange: the timer of the deadline may come late.
+        SessionCore sut = authenticatingCore(Duration.ZERO);
+        sut.connect(authenticating, 0);
+
+        // Act
+        sut.authentication(authenticating, null, null, seconds(elapsed));
+
+        // Assert
+        assertThat(requireNonNull(port.results.get(1L)).failure())
+                .isInstanceOf(MqttConnectException.class)
+                .hasRootCauseInstanceOf(TimeoutException.class)
+                .hasRootCauseMessage("Authentication call deadline expired");
+        assertThat(port.transportOpenings).isEmpty();
+    }
+
+    @Test
+    void an_answer_that_returns_after_the_deadline_sends_no_auth() {
+        // Arrange: the timer of the deadline may come late.
+        SessionCore sut = connectingWithMethod(Duration.ZERO);
+        sut.received(1, challenge(null), seconds(29), 0);
+        port.sent.clear();
+
+        // Act
+        sut.authentication(authenticating, null, null, seconds(31));
+
+        // Assert
+        assertThat(port.sent).isEmpty();
+        assertThat(requireNonNull(port.results.get(1L)).failure())
+                .isInstanceOf(MqttConnectException.class)
+                .hasRootCauseInstanceOf(TimeoutException.class)
+                .hasRootCauseMessage("Authentication call deadline expired");
+    }
+
+    @Test
+    void an_acceptance_that_returns_after_the_deadline_hands_the_connection_off() {
+        // Arrange: the timer of the deadline may come late.
+        SessionCore sut = connectingWithMethod(Duration.ZERO);
+        sut.received(1, accepting(false, null), seconds(29), 0);
+
+        // Act
+        sut.authentication(authenticating, null, null, seconds(31));
+
+        // Assert
+        assertThat(port.connections).isEmpty();
+        assertThat(port.sent).last().isEqualTo(plainDisconnect());
+        closeHandedOff(sut, 1, seconds(31));
+        assertThat(requireNonNull(port.results.get(1L)).failure())
+                .isInstanceOf(MqttConnectException.class)
+                .hasRootCauseInstanceOf(TimeoutException.class)
+                .hasRootCauseMessage("Authentication call deadline expired");
+    }
+
+    @Test
+    void a_deadline_during_a_call_names_the_call_and_interrupts_it() {
+        // Arrange
+        SessionCore sut = authenticatingCore(Duration.ZERO);
+        sut.connect(authenticating, 0);
+
+        // Act
+        sut.timer(1, CONNECT, seconds(30));
+
+        // Assert
+        assertThat(requireNonNull(port.results.get(1L)).failure())
+                .isInstanceOf(MqttConnectException.class)
+                .hasRootCauseMessage("Authentication call deadline expired");
+        assertThat(port.cancellations).containsExactly(authenticating);
+        assertThat(port.transportOpenings).isEmpty();
+    }
+
+    @Test
+    void an_auth_of_the_broker_does_not_extend_the_deadline_which_names_its_packets() {
+        // Arrange: the broker continues the authentication late, and the client answers.
+        SessionCore sut = connectingWithMethod(Duration.ZERO);
+        sut.received(1, challenge(null), seconds(29), 0);
+        sut.authentication(authenticating, null, null, seconds(29));
+
+        // Act
+        sut.timer(1, CONNECT, seconds(30));
+
+        // Assert: the attempt waited for the broker, and no DISCONNECT precedes a CONNACK.
+        assertThat(requireNonNull(port.results.get(1L)).failure())
+                .isInstanceOf(MqttConnectException.class)
+                .hasRootCauseInstanceOf(TimeoutException.class)
+                .hasRootCauseMessage("AUTH or CONNACK deadline expired");
+        assertThat(port.sent).noneMatch(Packet.Disconnect.class::isInstance);
+    }
+
+    @Test
+    void each_auth_of_the_broker_goes_to_the_application_whose_answer_goes_back() {
+        // Arrange
+        SessionCore sut = connectingWithMethod(Duration.ZERO);
+        byte[] challenge = {1};
+        byte[] answer = {2};
+        port.calls.clear();
+        port.sent.clear();
+
+        // Act & Assert: a round with data.
+        sut.received(1, challenge(challenge), 0, 0);
+        assertThat(port.calls)
+                .containsExactly(new Call(authenticating, AuthenticationCall.ANSWER, challenge));
+        assertThat(port.sent).isEmpty();
+        sut.authentication(authenticating, answer, null, 0);
+        assertThat(port.sent).containsExactly(new Packet.Auth(
+                ReasonCode.CONTINUE_AUTHENTICATION,
+                authentication(METHOD, answer)
+        ));
+
+        // Act & Assert: a round without data; the AUTH carries the method alone.
+        sut.received(1, challenge(null), 0, 0);
+        assertThat(port.calls).last()
+                .isEqualTo(new Call(authenticating, AuthenticationCall.ANSWER, null));
+        sut.authentication(authenticating, null, null, 0);
+        assertThat(port.sent).last().isEqualTo(new Packet.Auth(
+                ReasonCode.CONTINUE_AUTHENTICATION,
+                authentication(METHOD, null)
+        ));
+        assertThat(sut.state()).isEqualTo(CONNECTING);
+    }
+
+    @Test
+    void a_failure_of_an_answer_closes_the_connection_without_disconnect() {
+        // Arrange
+        SessionCore sut = connectingWithMethod(Duration.ZERO);
+        var failure = new IllegalStateException("bad challenge");
+        sut.received(1, challenge(null), 0, 0);
+        port.sent.clear();
+
+        // Act
+        sut.authentication(authenticating, null, failure, 0);
+
+        // Assert
+        assertThat(requireNonNull(port.results.get(1L)).failure())
+                .isInstanceOf(MqttConnectException.class)
+                .hasMessage("Enhanced authentication failed")
+                .hasCause(failure);
+        assertThat(port.sent).isEmpty();
+        assertThat(sut.state()).isEqualTo(DISCONNECTED);
+    }
+
+    @Test
+    void a_refusal_ends_the_attempt_and_interrupts_the_answer_that_it_waits_for() {
+        // Arrange
+        SessionCore sut = connectingWithMethod(Duration.ZERO);
+        sut.received(1, challenge(null), 0, 0);
+        port.sent.clear();
+
+        // Act
+        sut.received(1, new Packet.ConnAck(false, ReasonCode.NOT_AUTHORIZED, EMPTY), 0, 0);
+
+        // Assert
+        assertThat(requireNonNull(port.results.get(1L)).failure())
+                .isInstanceOfSatisfying(
+                        MqttConnectException.class,
+                        refusal -> assertThat(refusal.reasonCode())
+                                .contains(ReasonCode.NOT_AUTHORIZED)
+                );
+        assertThat(port.cancellations).containsExactly(authenticating);
+        assertThat(port.sent).isEmpty();
+    }
+
+    @Test
+    void an_auth_before_the_answer_to_the_one_before_breaks_the_protocol() {
+        // Arrange
+        SessionCore sut = connectingWithMethod(Duration.ZERO);
+        sut.received(1, challenge(null), 0, 0);
+        port.sent.clear();
+
+        // Act
+        sut.received(1, challenge(null), 0, 0);
+
+        // Assert: the client closes the connection, and interrupts the answer.
+        assertThat(requireNonNull(port.results.get(1L)).failure())
+                .isInstanceOf(MqttConnectException.class)
+                .cause()
+                .isInstanceOf(MqttProtocolException.class)
+                .hasMessage("AUTH before the answer to the one before");
+        assertThat(port.calls).filteredOn(call -> call.call() == AuthenticationCall.ANSWER)
+                .hasSize(1);
+        assertThat(port.cancellations).containsExactly(authenticating);
+        assertThat(port.sent).isEmpty();
+    }
+
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("strayAuths")
+    void an_auth_that_does_not_continue_the_authentication_of_the_method_breaks_the_protocol(
+            String description,
+            Packet.Auth auth,
+            String violation
+    ) {
+        // Arrange
+        SessionCore sut = connectingWithMethod(Duration.ZERO);
+        port.calls.clear();
+        port.sent.clear();
+
+        // Act
+        sut.received(1, auth, 0, 0);
+
+        // Assert
+        assertThat(requireNonNull(port.results.get(1L)).failure())
+                .isInstanceOf(MqttConnectException.class)
+                .cause()
+                .isInstanceOf(MqttProtocolException.class)
+                .hasMessage(violation);
+        assertThat(port.calls).isEmpty();
+        assertThat(port.sent).isEmpty();
+    }
+
+    private static Stream<Arguments> strayAuths() {
+        String method = "AUTH with another Authentication Method than the CONNECT";
+        String reason = "AUTH that does not continue the authentication";
+        return Stream.of(
+                Arguments.of(
+                        "another method",
+                        new Packet.Auth(
+                                ReasonCode.CONTINUE_AUTHENTICATION,
+                                authentication("PLAIN", null)
+                        ),
+                        method
+                ),
+                Arguments.of(
+                        "no method",
+                        new Packet.Auth(ReasonCode.CONTINUE_AUTHENTICATION, EMPTY),
+                        method
+                ),
+                Arguments.of(
+                        "re-authentication",
+                        new Packet.Auth(ReasonCode.RE_AUTHENTICATE, authentication(METHOD, null)),
+                        reason
+                ),
+                Arguments.of(
+                        "success",
+                        new Packet.Auth(ReasonCode.SUCCESS, authentication(METHOD, null)),
+                        reason
+                )
+        );
+    }
+
+    @Test
+    void an_auth_before_the_connect_breaks_the_protocol() {
+        // Arrange: the connection has not sent its CONNECT yet.
+        SessionCore sut = authenticatingCore(Duration.ZERO);
+        sut.connect(authenticating, 0);
+        sut.authentication(authenticating, null, null, 0);
+        port.calls.clear();
+
+        // Act
+        sut.received(1, challenge(null), 0, 0);
+
+        // Assert
+        assertThat(requireNonNull(port.results.get(1L)).failure())
+                .isInstanceOf(MqttConnectException.class)
+                .hasRootCauseMessage("Expected CONNACK");
+        assertThat(port.calls).isEmpty();
+        assertThat(port.sent).isEmpty();
+    }
+
+    @Test
+    void an_auth_before_the_connack_breaks_the_protocol_for_a_client_without_a_method() {
+        // Arrange
+        SessionCore mqtt5 = mqtt5Core(Duration.ZERO);
+        mqtt5.connect(attempt(1), 0);
+        mqtt5.opened(1);
+
+        // Act
+        mqtt5.received(1, challenge(null), 0, 0);
+
+        // Assert
+        assertThat(requireNonNull(port.results.get(1L)).failure())
+                .isInstanceOf(MqttConnectException.class)
+                .hasRootCauseMessage("Expected CONNACK");
+        assertThat(port.calls).isEmpty();
+    }
+
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("authenticationData")
+    void a_connection_is_established_only_once_the_application_has_accepted_its_connack(
+            String description,
+            byte @Nullable [] data
+    ) {
+        // Arrange
+        SessionCore sut = connectingWithMethod(Duration.ZERO);
+        port.calls.clear();
+
+        // Act & Assert: the CONNACK goes to the application, and the reader stops.
+        sut.received(1, accepting(false, data), seconds(1), 0);
+        assertThat(port.calls)
+                .containsExactly(new Call(authenticating, AuthenticationCall.ACCEPTED, data));
+        assertThat(port.readingStopped).containsExactly(1L);
+        assertThat(port.admitted).isEmpty();
+        assertThat(port.connections).isEmpty();
+        assertThat(port.results).isEmpty();
+        assertThat(port.timers).containsKey(CONNECT);
+        assertThat(sut.state()).isEqualTo(CONNECTING);
+
+        // Act & Assert: the connection is established when the call has returned.
+        sut.authentication(authenticating, null, null, seconds(2));
+        assertThat(port.admitted).containsExactly(1L);
+        assertThat(port.connections).hasSize(1);
+        assertThat(requireNonNull(port.results.get(1L)).value()).isInstanceOf(ConnAck.class);
+        assertThat(port.timers).doesNotContainKey(CONNECT);
+        assertThat(port.cancellations).isEmpty();
+        assertThat(sut.state()).isEqualTo(CONNECTED);
+    }
+
+    @Test
+    void what_waited_for_the_connection_goes_out_once_the_application_has_accepted_it() {
+        // Arrange: a subscription that the application asked for during the attempt.
+        SessionCore sut = connectingWithMethod(Duration.ZERO);
+        sut.subscribe(2, subscription("a/#"));
+        sut.received(1, accepting(false, null), 0, 0);
+        port.sent.clear();
+
+        // Act: nothing arrives between the CONNACK and the acceptance.
+        sut.authentication(authenticating, null, null, 0);
+
+        // Assert
+        assertThat(port.sent).hasSize(1).allMatch(Packet.Subscribe.class::isInstance);
+    }
+
+    @Test
+    void what_arrives_before_the_acceptance_waits_and_follows_in_its_order() {
+        // Arrange
+        SessionCore sut = connectingWithMethod(Duration.ZERO);
+        sut.received(1, accepting(false, null), 0, 0);
+        port.sent.clear();
+
+        // Act & Assert: the client answers nothing before the application has accepted.
+        sut.received(1, qosOnePublication(1, "a/b", false), 0, 2);
+        sut.received(1, qosOnePublication(2, "a/b", false), 0, 2);
+        assertThat(port.sent).isEmpty();
+        sut.authentication(authenticating, null, null, 0);
+
+        // Assert
+        assertThat(port.sent)
+                .filteredOn(Packet.PubAck.class::isInstance)
+                .extracting(packet -> ((Packet.PubAck) packet).packetId())
+                .containsExactly(1, 2);
+    }
+
+    @ParameterizedTest(name = "{0} reconnects: {1}")
+    @CsvSource({
+            "SESSION_TAKEN_OVER,false",
+            "ADMINISTRATIVE_ACTION,false",
+            "SERVER_SHUTTING_DOWN,true"
+    })
+    void a_broker_disconnect_before_the_acceptance_ends_the_established_connection_with_its_reason(
+            ReasonCode reason,
+            boolean reconnects
+    ) {
+        // Arrange
+        SessionCore sut = authenticatingCore(
+                Duration.ZERO,
+                false,
+                ReconnectBackoff.exponential(Duration.ofSeconds(1), Duration.ofSeconds(1))
+        );
+        connectWithMethod(sut);
+        sut.received(1, accepting(false, null), 0, 0);
+
+        // Act & Assert: the DISCONNECT waits, with the publication before it.
+        sut.received(1, qosOnePublication(1, "a/b", false), 0, 2);
+        sut.received(1, new Packet.Disconnect(reason, EMPTY), 0, 0);
+        assertThat(port.ends).isEmpty();
+        sut.authentication(authenticating, null, null, 0);
+
+        // Assert: the connection was established, and then ended as the broker said.
+        assertThat(port.connections).hasSize(1);
+        assertThat(port.sent).filteredOn(Packet.PubAck.class::isInstance).hasSize(1);
+        assertThat(port.ends).singleElement().satisfies(end -> assertThat(end.cause())
+                .containsInstanceOf(MqttBrokerDisconnectException.class));
+        assertThat(sut.state()).isEqualTo(reconnects ? RECONNECT_WAIT : DISCONNECTED);
+    }
+
+    @Test
+    void the_end_of_the_transport_before_the_acceptance_ends_the_established_connection() {
+        // Arrange
+        SessionCore sut = connectingWithMethod(Duration.ZERO);
+        var cause = new IOException("closed");
+        sut.received(1, accepting(false, null), 0, 0);
+
+        // Act & Assert: the end waits behind the publication that arrived before it.
+        sut.received(1, qosOnePublication(1, "a/b", false), 0, 2);
+        sut.closed(1, cause);
+        assertThat(port.ends).isEmpty();
+        assertThat(sut.state()).isEqualTo(CONNECTING);
+        sut.authentication(authenticating, null, null, 0);
+
+        // Assert
+        assertThat(port.connections).hasSize(1);
+        assertThat(port.sent).filteredOn(Packet.PubAck.class::isInstance).hasSize(1);
+        assertThat(port.ends).singleElement()
+                .satisfies(end -> assertThat(end.cause()).containsSame(cause));
+        assertThat(sut.state()).isEqualTo(DISCONNECTED);
+    }
+
+    @Test
+    void the_end_of_another_connection_does_not_wait_for_the_acceptance() {
+        // Arrange
+        SessionCore sut = connectingWithMethod(Duration.ZERO);
+        sut.received(1, accepting(false, null), 0, 0);
+
+        // Act
+        sut.closed(2, new IOException("another connection"));
+        sut.authentication(authenticating, null, null, 0);
+
+        // Assert
+        assertThat(port.ends).isEmpty();
+        assertThat(sut.state()).isEqualTo(CONNECTED);
+    }
+
+    @Test
+    void the_end_of_the_transport_ends_a_connection_that_awaits_no_acceptance_at_once() {
+        // Arrange
+        SessionCore sut = connectingWithMethod(Duration.ZERO);
+        var cause = new IOException("closed");
+
+        // Act
+        sut.closed(1, cause);
+
+        // Assert
+        assertThat(requireNonNull(port.results.get(1L)).failure())
+                .isInstanceOf(MqttConnectException.class)
+                .hasCause(cause);
+        assertThat(sut.state()).isEqualTo(DISCONNECTED);
+    }
+
+    @ParameterizedTest(name = "{0}")
+    @CsvSource({"count,0,65536", "bytes,33554432,1"})
+    void qos_0_publications_without_room_are_dropped_before_the_acceptance(
+            String limit,
+            int size,
+            int room
+    ) {
+        // Arrange: as many publications as the mailbox admits, in number or in bytes.
+        SessionCore sut = connectingWithMethod(Duration.ZERO);
+        sut.received(1, accepting(false, null), 0, 0);
+        for (int count = 0; count < room; count++) {
+            sut.received(1, publication(), 0, size);
+        }
+        assertThat(port.dropped).isZero();
+
+        // Act
+        sut.received(1, publication(), 0, 1);
+
+        // Assert: the publication is dropped, and the other packets keep their room.
+        assertThat(port.dropped).isEqualTo(1);
+        sut.received(1, qosOnePublication(1, "a/b", false), 0, 2);
+        assertThat(port.sent).noneMatch(Packet.Disconnect.class::isInstance);
+        sut.authentication(authenticating, null, null, 0);
+        assertThat(sut.state()).isEqualTo(CONNECTED);
+        assertThat(port.sent).filteredOn(Packet.PubAck.class::isInstance).hasSize(1);
+    }
+
+    @ParameterizedTest(name = "{0}")
+    @CsvSource({"count,0,65536", "bytes,33554432,1"})
+    void another_packet_without_room_before_the_acceptance_hands_the_connection_off(
+            String limit,
+            int size,
+            int room
+    ) {
+        // Arrange: QoS 0 publications take none of the room of the other packets.
+        SessionCore sut = connectingWithMethod(Duration.ZERO);
+        sut.received(1, accepting(false, null), 0, 0);
+        sut.received(1, publication(), 0, 1);
+        for (int count = 0; count < room; count++) {
+            sut.received(1, qosOnePublication(count % 65_535 + 1, "a/b", false), 0, size);
+        }
+        assertThat(port.sent).noneMatch(Packet.Disconnect.class::isInstance);
+
+        // Act
+        sut.received(1, qosOnePublication(1, "a/b", true), 0, 1);
+
+        // Assert: the overload fails the attempt once the connection is handed off.
+        assertThat(port.sent).last().isEqualTo(plainDisconnect());
+        assertThat(port.dropped).isZero();
+        closeHandedOff(sut, 1);
+        assertThat(requireNonNull(port.results.get(1L)).failure())
+                .isInstanceOf(MqttConnectException.class)
+                .cause()
+                .isInstanceOf(MqttCapacityException.class)
+                .hasMessage("Incoming mailbox capacity");
+        assertThat(port.sent).noneMatch(Packet.PubAck.class::isInstance);
+    }
+
+    @Test
+    void a_failure_of_the_acceptance_hands_the_connection_off_and_ends_the_session_it_started() {
+        // Arrange: a persistent session, which the CONNACK started on the broker.
+        SessionCore sut = connectingWithMethod(Duration.ofHours(1));
+        var failure = new IllegalStateException("the broker did not prove itself");
+        sut.received(1, accepting(false, null), 0, 0);
+        // The CONNACK ended the receptions under a new number. Discarding the client's session
+        // would take another.
+        long session = sut.sessionNumber();
+        sut.received(1, qosOnePublication(1, "a/b", false), 0, 2);
+
+        // Act & Assert: DISCONNECT asks the broker to discard the Will and the session, and
+        // the attempt waits until its transport has closed the connection after it.
+        sut.authentication(authenticating, null, failure, 0);
+        assertThat(port.sent).last().isEqualTo(sessionEndingDisconnect());
+        sut.sent(1, port.ticket, 0);
+        assertThat(port.finishing).isEqualTo(1);
+        assertThat(port.results).isEmpty();
+        sut.closed(1, brokerClosed());
+
+        // Assert: the attempt fails without an established connection. What followed the
+        // CONNACK is dropped, and the client keeps its own session.
+        assertThat(requireNonNull(port.results.get(1L)).failure())
+                .isInstanceOf(MqttConnectException.class)
+                .hasMessage("Enhanced authentication failed")
+                .hasCause(failure);
+        assertThat(port.connections).isEmpty();
+        assertThat(port.admitted).isEmpty();
+        assertThat(port.sent).noneMatch(Packet.PubAck.class::isInstance);
+        assertThat(sut.sessionNumber()).isEqualTo(session);
+        assertThat(sut.state()).isEqualTo(DISCONNECTED);
+    }
+
+    @Test
+    void a_handed_off_connection_whose_session_ends_with_it_takes_no_session_expiry() {
+        // Arrange: the session that the CONNACK started on the broker ends with its connection.
+        SessionCore sut = connectingWithMethod(Duration.ZERO);
+        sut.received(1, accepting(false, null), 0, 0);
+
+        // Act
+        sut.authentication(authenticating, null, new IllegalStateException("not the broker"), 0);
+
+        // Assert
+        assertThat(port.sent).last().isEqualTo(plainDisconnect());
+    }
+
+    @Test
+    void a_handed_off_connection_that_stays_open_fails_the_attempt_at_its_disconnect_deadline() {
+        // Arrange: the broker leaves the connection open after the DISCONNECT.
+        SessionCore sut = connectingWithMethod(Duration.ZERO);
+        var failure = new IllegalStateException("not the broker");
+        sut.received(1, accepting(false, null), 0, 0);
+        sut.authentication(authenticating, null, failure, 0);
+        sut.sent(1, port.ticket, 0);
+
+        // Act
+        sut.timer(1, SessionCore.Timer.DISCONNECT, seconds(30));
+
+        // Assert
+        assertThat(requireNonNull(port.results.get(1L)).failure())
+                .isInstanceOf(MqttConnectException.class)
+                .hasCause(failure);
+        assertThat(sut.state()).isEqualTo(DISCONNECTED);
+    }
+
+    @Test
+    void a_handed_off_connection_keeps_the_session_that_the_broker_had() {
+        // Arrange: the client and the broker have a session, which the second CONNACK continues.
+        SessionCore sut = connectingWithMethod(Duration.ofHours(1));
+        sut.received(1, accepting(false, null), 0, 0);
+        sut.authentication(authenticating, null, null, 0);
+        sut.closed(1, new IOException("closed"));
+        ConnectionAttempt second = attempt(2);
+        sut.connect(second, 0);
+        sut.authentication(second, null, null, 0);
+        sut.opened(2);
+        long session = sut.sessionNumber();
+        sut.received(2, accepting(true, null), 0, 0);
+
+        // Act
+        sut.authentication(second, null, new IllegalStateException("not the broker"), 0);
+
+        // Assert: the DISCONNECT leaves the broker's session, and the client keeps its own.
+        assertThat(port.sent).last().isEqualTo(plainDisconnect());
+        closeHandedOff(sut, 2);
+        assertThat(requireNonNull(port.results.get(2L)).failure())
+                .isInstanceOf(MqttConnectException.class);
+        assertThat(sut.sessionNumber()).isEqualTo(session);
+    }
+
+    @ParameterizedTest(name = "a broker that takes packets of {0} bytes")
+    @CsvSource({"2, false", "8, false", "9, true"})
+    void a_handed_off_connection_ends_the_session_only_within_the_maximum_packet_size(
+            int limit,
+            boolean ends
+    ) {
+        // Arrange: the CONNACK started a session on a broker that takes packets of `limit`.
+        SessionCore sut = connectingWithMethod(Duration.ofHours(1));
+        sut.received(
+                1,
+                new Packet.ConnAck(
+                        false,
+                        ReasonCode.SUCCESS,
+                        new Properties(List.of(
+                                new Property.StringValue(PropertyId.AUTHENTICATION_METHOD, METHOD),
+                                maximumPacketSize(limit)
+                        ))
+                ),
+                0,
+                0
+        );
+
+        // Act
+        sut.authentication(authenticating, null, new IllegalStateException("not the broker"), 0);
+
+        // Assert: the DISCONNECT that ends the session takes nine bytes.
+        assertThat(port.sent).last()
+                .isEqualTo(ends ? sessionEndingDisconnect() : plainDisconnect());
+    }
+
+    @Test
+    void a_session_continued_after_a_hand_off_that_started_one_subscribes_again() {
+        // Arrange: the broker lost the client's session, and kept the one that the CONNECT of
+        // the handed-off connection started.
+        SessionCore sut = subscribedWithMethod();
+        ConnectionAttempt second = attempt(3);
+        reconnectWithMethod(sut, second, 2);
+        sut.received(2, accepting(false, null), 0, 0);
+        sut.authentication(second, null, new IllegalStateException("not the broker"), 0);
+        closeHandedOff(sut, 2);
+        port.sent.clear();
+        ConnectionAttempt third = attempt(4);
+        reconnectWithMethod(sut, third, 3);
+        long session = sut.sessionNumber();
+
+        // Act: the next CONNACK continues a session.
+        sut.received(3, accepting(true, null), 0, 0);
+        sut.authentication(third, null, null, 0);
+
+        // Assert: the client keeps its own session, and creates the subscription again.
+        assertThat(sut.sessionNumber()).isEqualTo(session);
+        assertThat(port.sent).last().isInstanceOfSatisfying(
+                Packet.Subscribe.class,
+                subscribe -> assertThat(subscribe.subscriptions().getFirst().filter())
+                        .isEqualTo(new TopicFilter("a/#"))
+        );
+    }
+
+    @Test
+    void a_session_continued_after_a_hand_off_that_continued_it_keeps_its_subscriptions() {
+        // Arrange: the CONNACK of the handed-off connection continued the client's session.
+        SessionCore sut = subscribedWithMethod();
+        ConnectionAttempt second = attempt(3);
+        reconnectWithMethod(sut, second, 2);
+        sut.received(2, accepting(true, null), 0, 0);
+        sut.authentication(second, null, new IllegalStateException("not the broker"), 0);
+        closeHandedOff(sut, 2);
+        port.sent.clear();
+        ConnectionAttempt third = attempt(4);
+        reconnectWithMethod(sut, third, 3);
+
+        // Act
+        sut.received(3, accepting(true, null), 0, 0);
+        sut.authentication(third, null, null, 0);
+
+        // Assert
+        assertThat(port.sent).noneMatch(Packet.Subscribe.class::isInstance);
+    }
+
+    @Test
+    void a_session_continued_after_a_refused_connection_keeps_its_subscriptions() {
+        // Arrange: a CONNACK that refuses the connection starts no session.
+        SessionCore sut = subscribedWithMethod();
+        reconnectWithMethod(sut, attempt(3), 2);
+        sut.received(2, new Packet.ConnAck(false, ReasonCode.NOT_AUTHORIZED, EMPTY), 0, 0);
+        port.sent.clear();
+        ConnectionAttempt third = attempt(4);
+        reconnectWithMethod(sut, third, 3);
+
+        // Act
+        sut.received(3, accepting(true, null), 0, 0);
+        sut.authentication(third, null, null, 0);
+
+        // Assert
+        assertThat(port.sent).noneMatch(Packet.Subscribe.class::isInstance);
+    }
+
+    @Test
+    void a_connack_before_the_answer_to_an_auth_hands_the_connection_off() {
+        // Arrange: a session that outlives its connections, which the CONNACK starts.
+        SessionCore sut = connectingWithMethod(Duration.ofHours(1));
+        sut.received(1, challenge(null), 0, 0);
+        port.calls.clear();
+
+        // Act & Assert: the answer is interrupted, and the broker's Will and session discarded.
+        sut.received(1, accepting(false, null), 0, 0);
+        assertThat(port.cancellations).containsExactly(authenticating);
+        assertThat(port.calls).isEmpty();
+        assertThat(port.sent).last().isEqualTo(sessionEndingDisconnect());
+        sut.authentication(authenticating, null, null, 0);
+        assertThat(port.sent).last().isEqualTo(sessionEndingDisconnect());
+        closeHandedOff(sut, 1);
+
+        // Assert
+        assertThat(requireNonNull(port.results.get(1L)).failure())
+                .isInstanceOf(MqttConnectException.class)
+                .cause()
+                .isInstanceOf(MqttProtocolException.class)
+                .hasMessage("CONNACK before the answer to an AUTH");
+        assertThat(port.connections).isEmpty();
+    }
+
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("strayConnAcks")
+    void a_connack_that_does_not_name_the_method_hands_the_connection_off(
+            String description,
+            Packet.ConnAck ack,
+            String violation
+    ) {
+        // Arrange
+        SessionCore sut = connectingWithMethod(Duration.ZERO);
+        port.calls.clear();
+
+        // Act
+        sut.received(1, ack, 0, 0);
+
+        // Assert
+        assertThat(port.calls).isEmpty();
+        assertThat(port.sent).last().isEqualTo(plainDisconnect());
+        closeHandedOff(sut, 1);
+        assertThat(requireNonNull(port.results.get(1L)).failure())
+                .isInstanceOf(MqttConnectException.class)
+                .cause()
+                .isInstanceOf(MqttProtocolException.class)
+                .hasMessage(violation);
+        assertThat(port.connections).isEmpty();
+    }
+
+    private static Stream<Arguments> strayConnAcks() {
+        return Stream.of(
+                Arguments.of(
+                        "no method",
+                        connAck(),
+                        "CONNACK without the Authentication Method of the CONNECT"
+                ),
+                Arguments.of(
+                        "another method",
+                        new Packet.ConnAck(
+                                false,
+                                ReasonCode.SUCCESS,
+                                authentication("PLAIN", null)
+                        ),
+                        "CONNACK with another Authentication Method than the CONNECT"
+                )
+        );
+    }
+
+    @Test
+    void a_deadline_after_the_connack_hands_the_connection_off() {
+        // Arrange
+        SessionCore sut = connectingWithMethod(Duration.ZERO);
+        sut.received(1, accepting(false, null), seconds(29), 0);
+
+        // Act & Assert: the call is interrupted, and its late result changes nothing.
+        sut.timer(1, CONNECT, seconds(30));
+        assertThat(port.cancellations).containsExactly(authenticating);
+        assertThat(port.sent).last().isEqualTo(plainDisconnect());
+        sut.authentication(authenticating, null, null, seconds(30));
+        assertThat(port.connections).isEmpty();
+        closeHandedOff(sut, 1, seconds(30));
+
+        // Assert
+        assertThat(requireNonNull(port.results.get(1L)).failure())
+                .isInstanceOf(MqttConnectException.class)
+                .hasRootCauseInstanceOf(TimeoutException.class)
+                .hasRootCauseMessage("Authentication call deadline expired");
+    }
+
+    @Test
+    void a_failure_of_the_connection_after_its_connack_hands_it_off() {
+        // Arrange
+        SessionCore sut = connectingWithMethod(Duration.ZERO);
+        sut.received(1, accepting(false, null), 0, 0);
+
+        // Act: the broker sends what the client cannot decode.
+        sut.failed(1, new PacketDecodeException(ReasonCode.MALFORMED_PACKET, "malformed"));
+
+        // Assert
+        assertThat(port.sent).last().isEqualTo(plainDisconnect());
+        closeHandedOff(sut, 1);
+        assertThat(requireNonNull(port.results.get(1L)).failure())
+                .isInstanceOf(MqttConnectException.class)
+                .cause()
+                .isInstanceOf(MqttProtocolException.class)
+                .hasMessage("malformed");
+    }
+
+    @Test
+    void a_connection_that_closed_before_its_acceptance_failed_takes_no_disconnect() {
+        // Arrange
+        SessionCore sut = connectingWithMethod(Duration.ZERO);
+        var closed = new IOException("closed");
+        var failure = new IllegalStateException("the broker did not prove itself");
+        sut.received(1, accepting(false, null), 0, 0);
+        sut.closed(1, closed);
+        port.sent.clear();
+
+        // Act
+        sut.authentication(authenticating, null, failure, 0);
+
+        // Assert: the attempt fails at once, for what the application found.
+        assertThat(port.sent).isEmpty();
+        assertThat(requireNonNull(port.results.get(1L)).failure())
+                .isInstanceOf(MqttConnectException.class)
+                .hasCause(failure)
+                .hasSuppressedException(closed);
+        assertThat(port.connections).isEmpty();
+        assertThat(sut.state()).isEqualTo(DISCONNECTED);
+    }
+
+    @Test
+    void a_broker_that_takes_no_disconnect_has_a_handed_off_connection_closed_without_one() {
+        // Arrange: the smallest DISCONNECT takes two bytes.
+        SessionCore sut = connectingWithMethod(Duration.ofHours(1));
+        var failure = new IllegalStateException("the broker did not prove itself");
+        sut.received(
+                1,
+                new Packet.ConnAck(
+                        false,
+                        ReasonCode.SUCCESS,
+                        new Properties(List.of(
+                                new Property.StringValue(PropertyId.AUTHENTICATION_METHOD, METHOD),
+                                maximumPacketSize(1)
+                        ))
+                ),
+                0,
+                0
+        );
+        port.sent.clear();
+
+        // Act
+        sut.authentication(authenticating, null, failure, 0);
+
+        // Assert: the attempt fails at once, for what the application found.
+        assertThat(port.sent).isEmpty();
+        assertThat(requireNonNull(port.results.get(1L)).failure())
+                .isInstanceOf(MqttConnectException.class)
+                .hasCause(failure);
+        assertThat(port.connections).isEmpty();
+        assertThat(sut.state()).isEqualTo(DISCONNECTED);
+    }
+
+    @Test
+    void a_handed_off_connection_that_closes_before_its_disconnect_fails_the_attempt_at_once() {
+        // Arrange
+        SessionCore sut = connectingWithMethod(Duration.ZERO);
+        var failure = new IllegalStateException("the broker did not prove itself");
+        sut.received(1, accepting(false, null), 0, 0);
+        sut.authentication(authenticating, null, failure, 0);
+        assertThat(port.results).isEmpty();
+
+        // Act: the transport ends before the DISCONNECT is written.
+        sut.closed(1, new IOException("closed"));
+
+        // Assert
+        assertThat(requireNonNull(port.results.get(1L)).failure())
+                .isInstanceOf(MqttConnectException.class)
+                .hasCause(failure);
+        assertThat(sut.state()).isEqualTo(DISCONNECTED);
+    }
+
+    @Test
+    void a_disconnect_during_an_attempt_lets_its_authentication_finish() {
+        // Arrange
+        SessionCore sut = connectingWithMethod(Duration.ZERO);
+        sut.disconnect(2);
+        port.calls.clear();
+
+        // Act & Assert: the exchange goes on, uninterrupted, to the end.
+        sut.received(1, challenge(null), 0, 0);
+        sut.authentication(authenticating, null, null, 0);
+        sut.received(1, accepting(false, null), 0, 0);
+        assertThat(port.calls).extracting(Call::call)
+                .containsExactly(AuthenticationCall.ANSWER, AuthenticationCall.ACCEPTED);
+        assertThat(port.cancellations).isEmpty();
+        assertThat(port.sent).noneMatch(Packet.Disconnect.class::isInstance);
+        sut.authentication(authenticating, null, null, 0);
+
+        // Assert: the established connection closes as the application asked.
+        assertThat(port.connections).hasSize(1);
+        assertThat(port.sent).last()
+                .isEqualTo(new Packet.Disconnect(ReasonCode.SUCCESS, EMPTY));
+        sut.sent(1, port.ticket, 0);
+        assertThat(port.results.get(2L)).isEqualTo(new Result(null, null));
+    }
+
+    @Test
+    void a_disconnect_completes_when_the_acceptance_that_it_waited_for_fails() {
+        // Arrange
+        SessionCore sut = connectingWithMethod(Duration.ZERO);
+        sut.received(1, accepting(false, null), 0, 0);
+        sut.disconnect(2);
+
+        // Act & Assert: the disconnect() waits for the broker to close the connection too.
+        sut.authentication(authenticating, null, new IllegalStateException("refused"), 0);
+        sut.sent(1, port.ticket, 0);
+        assertThat(port.results).isEmpty();
+        sut.closed(1, brokerClosed());
+
+        // Assert
+        assertThat(port.sent).last().isEqualTo(plainDisconnect());
+        assertThat(port.results.get(2L)).isEqualTo(new Result(null, null));
+        assertThat(port.connections).isEmpty();
+    }
+
+    @Test
+    void a_stop_during_the_acceptance_fails_the_disconnect_that_waited_for_the_connection() {
+        // Arrange: the broker has accepted the connection.
+        SessionCore sut = connectingWithMethod(Duration.ZERO);
+        var failure = new IllegalStateException("the clock failed");
+        sut.received(1, accepting(false, null), 0, 0);
+        sut.disconnect(2);
+        port.sent.clear();
+
+        // Act: the client stops, which closes the connection at once.
+        sut.schedulerFailed(1, failure);
+
+        // Assert: no DISCONNECT was written, so the broker may publish the Will.
+        assertThat(port.cancellations).containsExactly(authenticating);
+        assertThat(port.sent).isEmpty();
+        assertThat(requireNonNull(port.results.get(2L)).failure())
+                .isInstanceOf(MqttConnectionLostException.class)
+                .hasCause(failure);
+        assertThat(port.connections).isEmpty();
+        assertThat(sut.state()).isEqualTo(DISCONNECTED);
+    }
+
+    @Test
+    void closing_during_the_acceptance_interrupts_it_and_writes_no_disconnect() {
+        // Arrange
+        SessionCore sut = connectingWithMethod(Duration.ZERO);
+        sut.received(1, accepting(false, null), 0, 0);
+        port.sent.clear();
+
+        // Act
+        sut.close(null);
+
+        // Assert
+        assertThat(port.cancellations).containsExactly(authenticating);
+        assertThat(port.sent).isEmpty();
+        assertThat(sut.state()).isEqualTo(CLOSED);
+    }
+
+    @Test
+    void the_result_of_a_call_of_an_earlier_attempt_changes_nothing() {
+        // Arrange: the first attempt failed, and the second waits for its first call.
+        SessionCore sut = authenticatingCore(Duration.ZERO);
+        sut.connect(authenticating, 0);
+        sut.authentication(authenticating, null, new IllegalStateException("failed"), 0);
+        sut.connect(attempt(2), 0);
+
+        // Act
+        sut.authentication(authenticating, null, null, 0);
+
+        // Assert
+        assertThat(port.transportOpenings).isEmpty();
+    }
+
+    @Test
+    void a_result_without_a_call_that_the_attempt_waits_for_changes_nothing() {
+        // Arrange
+        SessionCore sut = authenticatingCore(Duration.ZERO);
+        sut.connect(authenticating, 0);
+        sut.authentication(authenticating, null, null, 0);
+
+        // Act
+        sut.authentication(authenticating, null, null, 0);
+        sut.authentication(authenticating, null, new IllegalStateException("late"), 0);
+
+        // Assert
+        assertThat(port.transportOpenings).hasSize(1);
+        assertThat(port.results).isEmpty();
+    }
+
+    @Test
+    void an_attempt_lets_go_of_its_exchange_when_it_ends_while_it_waits_for_the_broker() {
+        // Arrange
+        SessionCore sut = connectingWithMethod(Duration.ZERO);
+
+        // Act
+        sut.received(1, new Packet.ConnAck(false, ReasonCode.SERVER_UNAVAILABLE, EMPTY), 0, 0);
+
+        // Assert
+        assertThat(port.cancellations).containsExactly(authenticating);
+    }
+
+    @Test
+    void an_attempt_to_reconnect_begins_its_authentication_anew() {
+        // Arrange: the first connection is established and then lost.
+        SessionCore sut = authenticatingCore(
+                Duration.ZERO,
+                false,
+                ReconnectBackoff.exponential(Duration.ofSeconds(1), Duration.ofSeconds(1))
+        );
+        connectWithMethod(sut);
+        sut.received(1, accepting(false, null), 0, 0);
+        sut.authentication(authenticating, null, null, 0);
+        sut.closed(1, new IOException("closed"));
+        assertThat(sut.state()).isEqualTo(RECONNECT_WAIT);
+
+        // Act
+        sut.timer(0, RECONNECT, seconds(1));
+
+        // Assert
+        assertThat(port.calls).extracting(Call::call).containsExactly(
+                AuthenticationCall.FIRST,
+                AuthenticationCall.ACCEPTED,
+                AuthenticationCall.FIRST
+        );
+        assertThat(port.calls.getLast().attempt()).isNotSameAs(authenticating);
+    }
+
+    /// An MQTT 5.0 core like `sut` that authenticates with [#METHOD], with `sessionExpiry` and
+    /// without credentials or reconnection.
+    private SessionCore authenticatingCore(Duration sessionExpiry) {
+        return authenticatingCore(sessionExpiry, false, ReconnectBackoff.disabled());
+    }
+
+    /// An MQTT 5.0 core like `sut` that authenticates with [#METHOD], with `sessionExpiry`,
+    /// with a credentials supplier if `credentialsRequired`, and reconnecting as `backoff` says.
+    private SessionCore authenticatingCore(
+            Duration sessionExpiry,
+            boolean credentialsRequired,
+            ReconnectBackoff backoff
+    ) {
+        return new SessionCore(
+                port,
+                "client",
+                Duration.ofSeconds(30),
+                Duration.ofSeconds(10),
+                MqttVersion.V5,
+                sessionExpiry,
+                1024,
+                null,
+                credentialsRequired,
+                METHOD,
+                backoff,
+                RetryRules.DEFAULT,
+                Duration.ofSeconds(60),
+                DisconnectionAccess::of,
+                ClientLimits.DEFAULT,
+                false
+        );
+    }
+
+    /// A core of [#authenticatingCore(Duration)] whose attempt `authenticating` has sent its
+    /// CONNECT, without authentication data, on connection 1.
+    private SessionCore connectingWithMethod(Duration sessionExpiry) {
+        SessionCore core = authenticatingCore(sessionExpiry);
+        connectWithMethod(core);
+        return core;
+    }
+
+    /// Has the attempt `authenticating` of `core`, which has no credentials supplier, send its
+    /// CONNECT, without authentication data, on connection 1.
+    private void connectWithMethod(SessionCore core) {
+        core.connect(authenticating, 0);
+        core.authentication(authenticating, null, null, 0);
+        core.opened(1);
+    }
+
+    /// A core of [#authenticatingCore(Duration)] with a session that outlives its connections:
+    /// the broker has granted the subscription to `a/#` on connection 1, which has closed since,
+    /// and the core has sent nothing after it.
+    private SessionCore subscribedWithMethod() {
+        SessionCore core = connectingWithMethod(Duration.ofHours(1));
+        core.received(1, accepting(false, null), 0, 0);
+        core.authentication(authenticating, null, null, 0);
+        core.subscribe(2, subscription("a/#"));
+        var subscribe = (Packet.Subscribe) port.sent.getLast();
+        core.received(
+                1,
+                new Packet.SubAck(subscribe.packetId(), List.of(ReasonCode.SUCCESS), EMPTY),
+                0,
+                0
+        );
+        core.closed(1, new IOException("closed"));
+        port.sent.clear();
+        return core;
+    }
+
+    /// Has `attempt` of `core`, which has no credentials supplier, send its CONNECT, without
+    /// authentication data, on `connection`.
+    private void reconnectWithMethod(SessionCore core, ConnectionAttempt attempt, long connection) {
+        core.connect(attempt, 0);
+        core.authentication(attempt, null, null, 0);
+        core.opened(connection);
+    }
+
+    /// What a packet says of an authentication: its `method`, and `data` unless that is null.
+    private static Properties authentication(String method, byte @Nullable [] data) {
+        var named = new Property.StringValue(PropertyId.AUTHENTICATION_METHOD, method);
+        return new Properties(data == null
+                ? List.of(named)
+                : List.of(named, new Property.BinaryValue(PropertyId.AUTHENTICATION_DATA, data)));
+    }
+
+    /// An AUTH with which the broker continues the authentication of [#METHOD], with `data`
+    /// unless that is null.
+    private static Packet.Auth challenge(byte @Nullable [] data) {
+        return new Packet.Auth(ReasonCode.CONTINUE_AUTHENTICATION, authentication(METHOD, data));
+    }
+
+    /// A CONNACK that accepts the connection of a client that authenticates with [#METHOD],
+    /// with `data` unless that is null.
+    private static Packet.ConnAck accepting(boolean sessionPresent, byte @Nullable [] data) {
+        return new Packet.ConnAck(sessionPresent, ReasonCode.SUCCESS, authentication(METHOD, data));
+    }
+
+    private void closeHandedOff(SessionCore core, long connection) {
+        closeHandedOff(core, connection, 0);
+    }
+
+    /// Has the DISCONNECT that hands off connection `connection` of `core` written at `now`,
+    /// and then the broker close the connection.
+    private void closeHandedOff(SessionCore core, long connection, long now) {
+        core.sent(connection, port.ticket, now);
+        core.closed(connection, brokerClosed());
+    }
+
+    /// The end that a gracefully closing transport reports once the broker has closed too.
+    private static EOFException brokerClosed() {
+        return new EOFException("Peer closed the byte stream");
+    }
+
+    /// The DISCONNECT that hands off a connection whose session the broker had, or ends with
+    /// the connection anyway.
+    private static Packet.Disconnect plainDisconnect() {
+        return new Packet.Disconnect(ReasonCode.SUCCESS, EMPTY);
+    }
+
+    /// The DISCONNECT that hands off a connection whose CONNECT started a session of the
+    /// broker's that would outlive it.
+    private static Packet.Disconnect sessionEndingDisconnect() {
+        return new Packet.Disconnect(
+                ReasonCode.SUCCESS,
+                new Properties(List.of(
+                        new Property.FourByteValue(PropertyId.SESSION_EXPIRY_INTERVAL, 0)
+                ))
+        );
+    }
+
     private void connected() {
         sut.connect(attempt(1), 0);
         accept();
@@ -5353,6 +6586,15 @@ class SessionCoreTest {
     private record TransportOpening(long generation, Duration timeout) {
     }
 
+    /// A call of the authentication that the core asked for: `call` for `attempt`, with the
+    /// authentication `data` of the broker's packet that it answers, or null.
+    private record Call(
+            ConnectionAttempt attempt,
+            AuthenticationCall call,
+            byte @Nullable [] data
+    ) {
+    }
+
     private static final class TestSubscription implements Subscription {
 
         final long id;
@@ -5406,6 +6648,17 @@ class SessionCoreTest {
         final List<ConnectionAttempt> attempts = new ArrayList<>();
         final List<ConnectionAttempt> evaluations = new ArrayList<>();
         final List<ConnectionAttempt> cancellations = new ArrayList<>();
+        // The calls of the authentication that the core asked for, in order.
+        final List<Call> calls = new ArrayList<>();
+        // The connections whose reading the core stopped, and those that it admitted, which
+        // read on.
+        final List<Long> readingStopped = new ArrayList<>();
+        final List<Long> admitted = new ArrayList<>();
+        // The QoS 0 publications that the core dropped.
+        int dropped;
+        // The connections that the core closed after their DISCONNECT, to end once the broker
+        // has closed them too.
+        int finishing;
         final List<TransportOpening> transportOpenings = new ArrayList<>();
         final List<Connection> connections = new ArrayList<>();
         final List<Long> registered = new ArrayList<>();
@@ -5446,7 +6699,7 @@ class SessionCoreTest {
 
         @Override
         public void finishConnection() {
-            throw new AssertionError("A clean session never replaces a broker session");
+            finishing++;
         }
 
         @Override
@@ -5460,7 +6713,17 @@ class SessionCoreTest {
         }
 
         @Override
-        public void cancelCredentials(ConnectionAttempt attempt) {
+        public void authenticate(
+                ConnectionAttempt attempt,
+                AuthenticationCall call,
+                byte @Nullable [] data
+        ) {
+            assertThat(timers).containsKey(CONNECT);
+            calls.add(new Call(attempt, call, data));
+        }
+
+        @Override
+        public void cancelCalls(ConnectionAttempt attempt) {
             cancellations.add(attempt);
         }
 
@@ -5471,7 +6734,18 @@ class SessionCoreTest {
         }
 
         @Override
+        public void stopReading(long generation) {
+            readingStopped.add(generation);
+        }
+
+        @Override
+        public void droppedPublication() {
+            dropped++;
+        }
+
+        @Override
         public void admit(long generation) {
+            admitted.add(generation);
         }
 
         @Override
@@ -5542,7 +6816,10 @@ class SessionCoreTest {
 
         @Override
         public void schedule(long generation, SessionCore.Timer timer, Duration delay) {
-            assertThat(opened).contains(generation);
+            // The wait to reconnect belongs to no connection.
+            if (timer != RECONNECT) {
+                assertThat(opened).contains(generation);
+            }
             timers.put(timer, delay);
         }
 
