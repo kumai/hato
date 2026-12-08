@@ -4347,6 +4347,32 @@ class SessionCoreTest {
         return MqttMessage.of(new Topic("a/b"), new byte[] {1, 2}, Qos.AT_LEAST_ONCE, false);
     }
 
+    /// An MQTT 5.0 core without an Authentication Method whose session outlives its
+    /// connections: `a/#` is subscribed, and the QoS 2 reception with the packet identifier 1
+    /// awaits PUBREL when connection 1 ends. Nothing that the core sent or delivered until then
+    /// is left in the port.
+    private SessionCore awaitingRelease() {
+        SessionCore core = mqtt5Core(Duration.ofHours(1));
+        core.connect(attempt(1), 0);
+        core.opened(1);
+        core.received(1, connAck(), 0, 0);
+        core.subscribe(2, subscription("a/#"));
+        core.received(1, exactlyOnce(1, false), 0, 1);
+        core.deliveryReady(port.deliveries.getLast().token());
+        core.written(1, port.ticket, 0);
+        core.failed(1, new IOException("connection lost"));
+        port.sent.clear();
+        port.deliveries.clear();
+        return core;
+    }
+
+    /// A QoS 2 publication to `a/b` with `packetId`, sent again if `dup`.
+    private static Packet.Publish exactlyOnce(int packetId, boolean dup) {
+        return new Packet.Publish(
+                new Topic("a/b"), new byte[] {1}, Qos.EXACTLY_ONCE, false, dup, packetId, EMPTY
+        );
+    }
+
     private static Packet.Publish qosOnePublication(int packetId, String topic, boolean dup) {
         return new Packet.Publish(
                 new Topic(topic), new byte[] {1, 2}, Qos.AT_LEAST_ONCE, false, dup, packetId, EMPTY
@@ -4714,6 +4740,106 @@ class SessionCoreTest {
 
         // Assert
         assertThat(port.sent).last().isInstanceOf(Packet.Subscribe.class);
+    }
+
+    @Test
+    void a_connack_that_starts_a_session_ends_the_deliveries_of_the_receptions_before_it() {
+        // Arrange: the broker lost the session of a reception, whose delivery the application
+        // may still hold.
+        SessionCore mqtt5 = awaitingRelease();
+        mqtt5.connect(attempt(3), 0);
+        mqtt5.opened(2);
+        int announced = port.sessions.size();
+
+        // Act: the CONNACK that starts another session names a method, which the client had
+        // not announced, so that no connection gets established.
+        mqtt5.received(2, connAck(new Property.StringValue(
+                PropertyId.AUTHENTICATION_METHOD,
+                "SCRAM-SHA-256"
+        )), 0, 0);
+
+        // Assert: the core announces a session number, under which no delivery from before
+        // the CONNACK counts.
+        assertThat(port.sessions)
+                .hasSize(announced + 1)
+                .last()
+                .isEqualTo(mqtt5.sessionNumber());
+    }
+
+    @ParameterizedTest(name = "another QoS {0} publication")
+    @EnumSource(value = Qos.class, names = {"AT_LEAST_ONCE", "EXACTLY_ONCE"})
+    void a_session_continued_after_a_connack_that_broke_the_protocol_continues_no_reception(
+            Qos qos
+    ) {
+        // Arrange: the broker lost the session, and named a method, which the client had not
+        // announced, in the CONNACK that started another. It kept that session, and
+        // continues it.
+        SessionCore mqtt5 = awaitingRelease();
+        mqtt5.connect(attempt(3), 0);
+        mqtt5.opened(2);
+        mqtt5.received(2, connAck(new Property.StringValue(
+                PropertyId.AUTHENTICATION_METHOD,
+                "SCRAM-SHA-256"
+        )), 0, 0);
+        mqtt5.connect(attempt(4), 0);
+        mqtt5.opened(3);
+        mqtt5.received(3, new Packet.ConnAck(true, ReasonCode.SUCCESS, EMPTY), 0, 0);
+        port.sent.clear();
+
+        // Act: the broker's session knows no reception, and uses the identifier again.
+        mqtt5.received(3, new Packet.Publish(
+                new Topic("a/b"),
+                new byte[] {2},
+                qos,
+                false,
+                false,
+                1,
+                EMPTY
+        ), 0, 1);
+
+        // Assert: the subscription takes the publication, which nothing answers before the
+        // application has taken it.
+        assertThat(port.deliveries).singleElement()
+                .satisfies(delivery -> assertThat(delivery.message().qos()).isEqualTo(qos));
+        assertThat(port.sent).isEmpty();
+    }
+
+    @ParameterizedTest(name = "a CONNACK with {0}")
+    @MethodSource("connAcksThatStartNoSession")
+    void a_session_continued_after_a_connack_that_started_none_keeps_its_receptions(
+            String description,
+            Packet.ConnAck ack
+    ) {
+        // Arrange
+        SessionCore mqtt5 = awaitingRelease();
+        mqtt5.connect(attempt(3), 0);
+        mqtt5.opened(2);
+        mqtt5.received(2, ack, 0, 0);
+        mqtt5.failed(2, new IOException("connection lost"));
+        mqtt5.connect(attempt(4), 0);
+        mqtt5.opened(3);
+        mqtt5.received(3, new Packet.ConnAck(true, ReasonCode.SUCCESS, EMPTY), 0, 0);
+        port.sent.clear();
+
+        // Act: the broker sends the publication again, for want of a PUBREC.
+        mqtt5.received(3, exactlyOnce(1, true), 0, 1);
+
+        // Assert: the client answers the repetition, and delivers nothing.
+        assertThat(port.sent).containsExactly(new Packet.PubRec(1, ReasonCode.SUCCESS, EMPTY));
+        assertThat(port.deliveries).isEmpty();
+    }
+
+    static Stream<Arguments> connAcksThatStartNoSession() {
+        return Stream.of(
+                Arguments.of(
+                        "Session Present",
+                        new Packet.ConnAck(true, ReasonCode.SUCCESS, EMPTY)
+                ),
+                Arguments.of(
+                        "a refusal",
+                        new Packet.ConnAck(false, ReasonCode.NOT_AUTHORIZED, EMPTY)
+                )
+        );
     }
 
     @Test
@@ -5291,6 +5417,8 @@ class SessionCoreTest {
         final List<Received> deliveries = new ArrayList<>();
         final List<Long> released = new ArrayList<>();
         final List<Long> forgotten = new ArrayList<>();
+        // The session numbers that the core announced, in order.
+        final List<Long> sessions = new ArrayList<>();
         final List<Long> ackTickets = new ArrayList<>();
         int ackSlots = Integer.MAX_VALUE;
         boolean acceptRegistration = true;
@@ -5495,6 +5623,7 @@ class SessionCoreTest {
 
         @Override
         public void sessionChanged(long session) {
+            sessions.add(session);
         }
 
         @Override

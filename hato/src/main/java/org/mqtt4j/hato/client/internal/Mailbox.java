@@ -207,7 +207,8 @@ final class Mailbox {
 
     private @Nullable Event termination;
 
-    // A stop belongs to the session and connection request, so it survives connection changes.
+    // A stop belongs to the session number and connection request, so it survives the connection
+    // changes that keep the number.
     private @Nullable Event stop;
 
     private long stopSession;
@@ -241,8 +242,8 @@ final class Mailbox {
         activeGeneration = generation;
     }
 
-    /// Session replacement and stop admission share the monitor. An admitted old handler
-    /// must not occupy the new session's stop slot while its CONNACK is being processed.
+    /// A new session number and stop admission share the monitor. An admitted old handler
+    /// must not occupy the new number's stop slot while its CONNACK is being processed.
     synchronized void activateSession(long session) {
         activeSession = session;
         if (stopSession != session) {

@@ -194,7 +194,9 @@ final class SessionCore {
 
         boolean readyDelivery(long token);
 
-        /// The numbered session replaced the previous one, whose receptions and failures lapse.
+        /// The receptions of the session with the number before `session` ended, and with them
+        /// what the application still does with their deliveries: no acknowledgement of one
+        /// counts any longer, and no failure of one stops the client.
         void sessionChanged(long session);
 
         void removeSubscription(long id, Subscription handle, @Nullable Throwable cause);
@@ -390,8 +392,9 @@ final class SessionCore {
 
     private Session session = new Session();
 
-    // Identifies the current session to delivery and mailbox code, which run outside the actor
-    // and must not reach its state. Every replacement of the session advances it.
+    // Identifies the session of the receptions to delivery and mailbox code, which run outside
+    // the actor and must not reach its state. Whatever ends those receptions advances it: a
+    // replacement of the session, and a CONNACK that starts a session of the broker's.
     private long sessionNumber = 1;
 
     // Incoming acknowledgements and outgoing PUBREL share the reserved send quota. Returned
@@ -935,10 +938,22 @@ final class SessionCore {
             } else {
                 if (ack.reasonCode() == ReasonCode.SUCCESS && !ack.sessionPresent()) {
                     // The CONNECT started a session of the broker's, which holds none of the
-                    // client's subscriptions, and the broker may keep it even if this
-                    // connection never gets established. A later connection that continues a
-                    // session may so continue that one.
+                    // client's subscriptions and knows none of its receptions, and the broker
+                    // may keep it even if this connection never gets established. A later
+                    // connection that continues a session may so continue that one. A
+                    // reception kept until then would take another publication with its
+                    // packet identifier for a repetition, or for a change of QoS that breaks
+                    // the protocol.
+                    //
+                    // Ceiling: the CONNACK may come from another broker than the one that
+                    // holds the session of those receptions, and nothing tells the client
+                    // so. That broker then resends a QoS 2 publication for which no PUBREC
+                    // reached it, and the application gets it again, as it may any QoS 1
+                    // publication. Receptions kept as doubtful, which only a PUBLISH that
+                    // could not continue them replaces, would avoid that, and would lose a
+                    // new publication that arrives as a resend.
                     subscriptions.sessionStarted();
+                    endReceptions();
                 }
                 switch (establishment.accept(
                         ack,
@@ -999,6 +1014,9 @@ final class SessionCore {
         ConnAck result = established.ack();
         boolean sessionPresent = result.sessionPresent();
         if (!sessionPresent) {
+            // Ceiling: the CONNACK ended the receptions already, so this ends none, and takes
+            // a pass over the delivery lanes to say so. Replacing only the rest of the session
+            // here would save the pass, and would rest on the CONNACK having done its part.
             discardSession();
             session.established = true;
             if (!cleanStart) {
@@ -1599,12 +1617,20 @@ final class SessionCore {
         }
     }
 
+    /// Ends the receptions of the session and, with a new session number, their deliveries:
+    /// whatever the application does with one from now on counts for nothing, be it an
+    /// acknowledgement or a failure that would stop the client, and even if it was on its way
+    /// to the core before this.
+    private void endReceptions() {
+        receptions.sessionDiscarded();
+        port.sessionChanged(++sessionNumber);
+    }
+
     private void discardSession() {
         publications.sessionDiscarded();
-        receptions.sessionDiscarded();
+        endReceptions();
         boolean established = session.established;
         session = new Session();
-        port.sessionChanged(++sessionNumber);
         // Every clean connection starts and discards a session; only persistent ones are news.
         if (established && !cleanStart) {
             log.info("Discarded session for {}", clientId);
@@ -1802,9 +1828,9 @@ final class SessionCore {
         }
     }
 
-    // State owned by one session. A CONNACK that starts a session without Session Present,
-    // permanent closure, or the end of a nonpersistent connection replaces it. SUBSCRIBE and
-    // UNSUBSCRIBE borrow its identifiers only until their connection ends.
+    // State owned by one session. The establishment of a connection whose CONNACK had no
+    // Session Present, permanent closure, or the end of a nonpersistent connection replaces it.
+    // SUBSCRIBE and UNSUBSCRIBE borrow its identifiers only until their connection ends.
     private static final class Session {
 
         final PacketIds packetIds = new PacketIds();

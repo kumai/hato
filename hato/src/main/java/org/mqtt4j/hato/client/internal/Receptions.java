@@ -45,7 +45,7 @@ final class Receptions {
     // Whether CONNECT announces a Receive Maximum that the broker must stay within: MQTT 5.0.
     private final boolean receiveMaximumAnnounced;
 
-    // The session's receptions; a new session replaces them.
+    // The session's receptions; a new session, the client's or the broker's, begins with none.
     private ReceiveTable received = new ReceiveTable(ACKNOWLEDGEMENT_LIMIT);
 
     // The connection's acknowledgement order; a connection end clears it.
@@ -474,6 +474,9 @@ final class Receptions {
         quota = new LongMap<>();
     }
 
+    /// The session's receptions end: the client discards its session, or a CONNACK without
+    /// Session Present started one of the broker's, which knows none of them. The core has the
+    /// deliveries of these receptions end with them.
     void sessionDiscarded() {
         received = new ReceiveTable(ACKNOWLEDGEMENT_LIMIT);
     }
