@@ -12,12 +12,14 @@ import org.mqtt4j.hato.internal.log.Log;
 import static java.util.Objects.requireNonNull;
 
 /// Makes the calls of the application that a connection attempt waits for: that of its
-/// credentials supplier, and those of its enhanced authentication. One worker makes them one
-/// after the other, so no two of a client run at once.
+/// credentials supplier, and those of its enhanced authentication. A re-authentication of an
+/// established connection waits for the latter too. One worker makes them one after the other,
+/// so no two of a client run at once.
 ///
 /// Serializes application calls even when an expired one ignores interruption.
-/// Only the latest pending call is retained; its attempt's connection deadline still applies
-/// while an earlier call is blocked. No new worker starts until that call returns.
+/// Only the latest pending call is retained. While an earlier call is blocked, the connection
+/// deadline of an attempt still applies, and a re-authentication waits as long as its connection
+/// lasts. No new worker starts until that call returns.
 ///
 /// The latest current result waits here until the actor takes it. Closing drops the result
 /// and every reference to the client, so a call that never returns cannot keep it reachable.
@@ -25,23 +27,23 @@ import static java.util.Objects.requireNonNull;
 /// the client itself.
 final class CredentialsEvaluator implements AutoCloseable {
 
-    /// What a call gave for `attempt`: the `credentials` of the supplier, the authentication
+    /// What a call gave for `requester`: the `credentials` of the supplier, the authentication
     /// `data` that the exchange returned, null for none, or the `failure` of the call.
     /// `authentication` tells which call of the authentication it was, and is null for the
     /// credentials supplier.
     record Result(
-            ConnectionAttempt attempt,
+            Requester requester,
             @Nullable AuthenticationCall authentication,
             @Nullable MqttCredentials credentials,
             byte @Nullable [] data,
             @Nullable Throwable failure
     ) {}
 
-    // A call for `attempt`: `authentication` of its exchange, with the authentication data
+    // A call for `requester`: `authentication` of its exchange, with the authentication data
     // `input` of the broker's packet that the call answers, null for none; or the credentials
     // supplier, without `authentication`.
     private record Request(
-            ConnectionAttempt attempt,
+            Requester requester,
             @Nullable AuthenticationCall authentication,
             byte @Nullable [] input
     ) {}
@@ -68,8 +70,8 @@ final class CredentialsEvaluator implements AutoCloseable {
     // Held here rather than on the worker's stack, so closing also releases it.
     private @Nullable Request evaluating;
 
-    // The application's exchange of the latest attempt, from the call that began it until the
-    // exchange ends: with `accepted`, with a call that fails, or with its attempt.
+    // The application's exchange of the latest requester, from the call that began it until the
+    // exchange ends: with `accepted`, with a call that fails, or with its requester.
     private EnhancedAuthentication.@Nullable Exchange exchange;
 
     private @Nullable Result completed;
@@ -97,10 +99,10 @@ final class CredentialsEvaluator implements AutoCloseable {
         request(new Request(attempt, null, null));
     }
 
-    /// Asks for `call` of the authentication of `attempt`, with the authentication `data` of
+    /// Asks for `call` of the authentication of `requester`, with the authentication `data` of
     /// the broker's packet that the call answers, null for none.
-    void authenticate(ConnectionAttempt attempt, AuthenticationCall call, byte @Nullable [] data) {
-        request(new Request(attempt, call, data));
+    void authenticate(Requester requester, AuthenticationCall call, byte @Nullable [] data) {
+        request(new Request(requester, call, data));
     }
 
     private synchronized void request(Request request) {
@@ -113,21 +115,25 @@ final class CredentialsEvaluator implements AutoCloseable {
         }
     }
 
-    /// Ends what `attempt` has here as the attempt ends: its exchange, and the call that it
-    /// waits for, if any, which is interrupted and whose result is dropped. A later attempt
-    /// begins only after this.
-    synchronized void cancel(ConnectionAttempt attempt) {
+    /// Ends what `requester` has here as it ends: its exchange, the call that it waits for, if
+    /// any, which is interrupted and whose result is dropped, and the result of a call of its
+    /// that the actor has not taken yet. A later requester begins only after this.
+    synchronized void cancel(Requester requester) {
         exchange = null;
         Request pending = requested;
-        if (pending != null && pending.attempt == attempt) {
+        if (pending != null && pending.requester == requester) {
             requested = null;
             if (worker != null) {
                 worker.interrupt();
             }
         }
+        Result kept = completed;
+        if (kept != null && kept.requester == requester) {
+            completed = null;
+        }
     }
 
-    /// Returns the latest result of a still requested attempt once.
+    /// Returns the latest result of a still requested call once.
     synchronized @Nullable Result take() {
         Result result = completed;
         completed = null;
@@ -176,7 +182,7 @@ final class CredentialsEvaluator implements AutoCloseable {
         synchronized (this) {
             request = evaluating;
             current = exchange;
-            // Closed, or its attempt ended, since the worker took it up.
+            // Closed, or its requester ended, since the worker took it up.
             if (request == null || requested != request) {
                 evaluating = null;
                 return;
@@ -197,7 +203,8 @@ final class CredentialsEvaluator implements AutoCloseable {
                             requireNonNull(authentication).begin(),
                             "Enhanced authentication began no exchange"
                     );
-                    // Closed, or its attempt ended, while the exchange began: it gets no call.
+                    // Closed, or its requester ended, while the exchange began: it gets no
+                    // call.
                     if (requested(request)) {
                         data = data(requireNonNull(begun.first(), RETURNED_NULL).orElse(null));
                     }
@@ -219,8 +226,8 @@ final class CredentialsEvaluator implements AutoCloseable {
     }
 
     /// Keeps the result of the call `request`, if it is still requested, and wakes the actor.
-    /// `begun` is the exchange that the call began, which stays for the attempt's later calls
-    /// unless the call failed.
+    /// `begun` is the exchange that the call began, which stays for the requester's later
+    /// calls unless the call failed.
     private void complete(
             Request request,
             EnhancedAuthentication.@Nullable Exchange begun,
@@ -241,7 +248,7 @@ final class CredentialsEvaluator implements AutoCloseable {
                 exchange = begun;
             }
             completed = new Result(
-                    request.attempt,
+                    request.requester,
                     request.authentication,
                     credentials,
                     data,
@@ -252,7 +259,8 @@ final class CredentialsEvaluator implements AutoCloseable {
         try {
             wake.run();
         } catch (Throwable cause) {
-            // Keep the single worker; the attempt's deadline reports the lost wake.
+            // Keep the single worker. An attempt's deadline reports the lost wake; a
+            // re-authentication stays under way until its connection ends.
             log.warn("Notification of an application call's result failed", cause);
         }
     }

@@ -96,12 +96,15 @@ final class ConnectionRequest {
         return backoff.enabled();
     }
 
-    /// Whether a connection failure keeps the request and schedules another attempt.
-    boolean retries(@Nullable Throwable cause) {
+    /// Whether the connection failure `cause` keeps the request and schedules another attempt.
+    /// A failure that the client `found` itself never keeps it away: such a failure can be an
+    /// exception of the application's, of any type, and only what the broker sent tells a reason
+    /// of the broker's.
+    boolean retries(@Nullable Throwable cause, boolean found) {
         return requested
                 && backoff.enabled()
                 && (established || rules.initialRetry())
-                && reconnectable(cause, rules);
+                && (found || reconnectable(cause, rules));
     }
 
     Duration nextDelay() {

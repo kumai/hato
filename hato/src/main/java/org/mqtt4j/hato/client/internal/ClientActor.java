@@ -252,6 +252,13 @@ public final class ClientActor implements MqttClient {
 
     private final Semaphore disconnectSlot = new Semaphore(1);
 
+    // So does reauthenticate(): publications that wait for their responses cannot refuse the
+    // call that keeps the connection authenticated.
+    private final Semaphore reauthenticateSlot = new Semaphore(1);
+
+    // Whether the application registered an enhanced authentication.
+    private final boolean authenticates;
+
     private final int waiterLimit;
 
     private final Semaphore waiterSlots;
@@ -386,6 +393,7 @@ public final class ClientActor implements MqttClient {
         cleanStart = sessionExpiry.isZero();
         reconnects = backoff.enabled();
         operationSlots = new Semaphore(limits.operations());
+        authenticates = authentication != null;
         commandLimit = commandLimit(limits);
         waiterLimit = CLIENT_WAITER_LIMIT + WAITERS_PER_SUBSCRIPTION * limits.subscriptions();
         waiterSlots = new Semaphore(waiterLimit);
@@ -403,7 +411,7 @@ public final class ClientActor implements MqttClient {
                 inlineHandlers,
                 waiterSlots,
                 waiterLimit,
-                List.of(operationSlots, connectSlot, disconnectSlot),
+                List.of(operationSlots, connectSlot, disconnectSlot, reauthenticateSlot),
                 commandLimit,
                 () -> refused(CapacityLimit.OBSERVATIONS)
         );
@@ -524,6 +532,11 @@ public final class ClientActor implements MqttClient {
     @Override
     public CompletableFuture<Void> disconnect() {
         return submit(Command.DISCONNECT, 0, null, null);
+    }
+
+    @Override
+    public CompletableFuture<Void> reauthenticate() {
+        return submit(Command.REAUTHENTICATE, 0, null, null);
     }
 
     @Override
@@ -693,7 +706,9 @@ public final class ClientActor implements MqttClient {
             @Nullable PublishTiming timing,
             @Nullable MqttMessage message
     ) {
-        boolean needsConnection = kind == Command.PUBLISH;
+        // A publication and a re-authentication belong to the connection that is established
+        // when the application calls.
+        boolean needsConnection = kind == Command.PUBLISH || kind == Command.REAUTHENTICATE;
         Mailbox.Event own;
         CompletableFuture<T> future;
         synchronized (lifecycleLock) {
@@ -701,6 +716,10 @@ public final class ClientActor implements MqttClient {
             Semaphore slot = null;
             if (stopping.get()) {
                 refusal = new IllegalStateException("Client is closed");
+            } else if (kind == Command.REAUTHENTICATE && !authenticates) {
+                refusal = new UnsupportedOperationException(
+                        "This client has no enhanced authentication"
+                );
             } else if (needsConnection && connectedGeneration == 0) {
                 refusal = new MqttNotConnectedException();
             } else {
@@ -769,12 +788,13 @@ public final class ClientActor implements MqttClient {
         }
     }
 
-    /// connect() and disconnect() first take their own slot; a concurrent second call shares the
-    /// operation slots.
+    /// connect(), disconnect() and reauthenticate() first take their own slot; a concurrent
+    /// second call shares the operation slots.
     private @Nullable Semaphore acquireSlot(Command kind) {
         Semaphore reserved = switch (kind) {
             case CONNECT -> connectSlot;
             case DISCONNECT -> disconnectSlot;
+            case REAUTHENTICATE -> reauthenticateSlot;
             case PUBLISH -> null;
         };
         if (reserved != null && reserved.tryAcquire()) {
@@ -1196,26 +1216,41 @@ public final class ClientActor implements MqttClient {
     }
 
     /// A result belongs to the attempt, which may span more than one connection. One for an
-    /// ended attempt is dropped before it can read the clock on behalf of a later attempt.
+    /// ended attempt is dropped before it can read the clock on behalf of a later attempt. A
+    /// result of a re-authentication belongs to that one alone. One that goes on no more has
+    /// its result dropped in the evaluator, so that none comes here to read the clock.
     private void applyCredentials() {
         CredentialsEvaluator.Result result = requireNonNull(credentials).take();
-        if (result == null || result.attempt() != activeAttempt) {
+        if (result == null) {
             return;
         }
-        if (result.authentication() == null) {
-            core.credentials(
-                    result.attempt(),
-                    result.credentials(),
-                    result.failure(),
-                    nanoTime(openedGeneration)
-            );
-        } else {
-            core.authentication(
-                    result.attempt(),
+        switch (result.requester()) {
+            case Reauthentication renewing -> core.reauthentication(
+                    renewing,
                     result.data(),
                     result.failure(),
                     nanoTime(openedGeneration)
             );
+            case ConnectionAttempt attempt -> {
+                if (attempt != activeAttempt) {
+                    return;
+                }
+                if (result.authentication() == null) {
+                    core.credentials(
+                            attempt,
+                            result.credentials(),
+                            result.failure(),
+                            nanoTime(openedGeneration)
+                    );
+                } else {
+                    core.authentication(
+                            attempt,
+                            result.data(),
+                            result.failure(),
+                            nanoTime(openedGeneration)
+                    );
+                }
+            }
         }
     }
 
@@ -1564,7 +1599,8 @@ public final class ClientActor implements MqttClient {
                 commandLimit
                         - operationSlots.availablePermits()
                         - connectSlot.availablePermits()
-                        - disconnectSlot.availablePermits(),
+                        - disconnectSlot.availablePermits()
+                        - reauthenticateSlot.availablePermits(),
                 listenerLane.usage(),
                 mailbox.size(),
                 mailbox.bytes(),
@@ -1619,10 +1655,11 @@ public final class ClientActor implements MqttClient {
         );
     }
 
-    // The shared operation slots plus the connect and disconnect slots. Every admitted operation
-    // holds one of them and posts one command, so the command count never refuses one.
+    // The shared operation slots plus the slots of connect(), disconnect() and reauthenticate().
+    // Every admitted operation holds one of them and posts one command, so the command count
+    // never refuses one.
     private static int commandLimit(ClientLimits limits) {
-        return limits.operations() + 2;
+        return limits.operations() + 3;
     }
 
     /// An empty mailbox or set of lanes must admit one packet up to the configured maximum, with
@@ -1683,16 +1720,16 @@ public final class ClientActor implements MqttClient {
 
         @Override
         public void authenticate(
-                ConnectionAttempt attempt,
+                Requester requester,
                 AuthenticationCall call,
                 byte @Nullable [] data
         ) {
-            requireNonNull(credentials).authenticate(attempt, call, data);
+            requireNonNull(credentials).authenticate(requester, call, data);
         }
 
         @Override
-        public void cancelCalls(ConnectionAttempt attempt) {
-            requireNonNull(credentials).cancel(attempt);
+        public void cancelCalls(Requester requester) {
+            requireNonNull(credentials).cancel(requester);
         }
 
         @Override
@@ -2595,7 +2632,8 @@ public final class ClientActor implements MqttClient {
     private enum Command {
         CONNECT,
         DISCONNECT,
-        PUBLISH
+        PUBLISH,
+        REAUTHENTICATE
     }
 
     /// An operation that the application started. It is also the event that starts the operation
@@ -2619,8 +2657,9 @@ public final class ClientActor implements MqttClient {
 
         private final Command command;
 
-        // The connection that a publication was admitted on. If another one is current when the
-        // actor starts the publication, the publication has lost its connection.
+        // The connection that a publication or a re-authentication was admitted on. If another
+        // one is current when the actor starts the operation, the operation has lost its
+        // connection.
         private final long admittedGeneration;
 
         // Present for a publication until the actor hands it to the core, which keeps it no
@@ -2680,6 +2719,15 @@ public final class ClientActor implements MqttClient {
                     message = null;
                     // The body size that publish() measured for the mailbox's byte bound.
                     core.publish(token, published, bytes());
+                }
+                case REAUTHENTICATE -> {
+                    synchronized (lifecycleLock) {
+                        if (admittedGeneration != connectedGeneration) {
+                            completeOperation(token, null, new MqttConnectionLostException());
+                            return;
+                        }
+                    }
+                    core.reauthenticate(token, future::isDone);
                 }
             }
         }

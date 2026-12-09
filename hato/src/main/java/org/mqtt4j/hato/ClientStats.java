@@ -360,8 +360,9 @@ public final class ClientStats {
 
         /// {@return the operation capacity in use, against its limit} A publication holds a slot
         /// until just before its future completes, so its continuations can start another
-        /// operation in its place, and so does each concurrent [MqttClient#connect()] or
-        /// [MqttClient#disconnect()] call beyond the first of each.
+        /// operation in its place, and so does each concurrent [MqttClient#connect()],
+        /// [MqttClient#disconnect()], or [MqttClient#reauthenticate()] call beyond the first of
+        /// each.
         public Usage operations() {
             return values.operations();
         }
@@ -417,8 +418,8 @@ public final class ClientStats {
         }
 
         /// {@return how long the oldest response that the client awaits, a PUBACK, PUBREC,
-        /// PUBCOMP, SUBACK, or UNSUBACK, has been awaited since the write that it answers
-        /// completed; empty if none is awaited} The response timeout of
+        /// PUBCOMP, SUBACK, UNSUBACK, or AUTH of a re-authentication, has been awaited since the
+        /// write that it answers completed; empty if none is awaited} The response timeout of
         /// [MqttClientBuilder#responseTimeout(Duration)] counts from the same time.
         public Optional<Duration> oldestResponseWait() {
             return Optional.ofNullable(values.oldestResponseWait());

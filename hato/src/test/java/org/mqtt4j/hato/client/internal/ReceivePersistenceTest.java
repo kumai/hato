@@ -719,7 +719,7 @@ class ReceivePersistenceTest {
 
         @Override
         public void authenticate(
-                ConnectionAttempt attempt,
+                Requester requester,
                 AuthenticationCall call,
                 byte @Nullable [] data
         ) {
@@ -727,7 +727,7 @@ class ReceivePersistenceTest {
         }
 
         @Override
-        public void cancelCalls(ConnectionAttempt attempt) {
+        public void cancelCalls(Requester requester) {
         }
 
         @Override

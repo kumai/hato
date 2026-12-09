@@ -17,7 +17,10 @@ final class ResponseDeadlines {
         PUBREC,
         PUBCOMP,
         SUBACK,
-        UNSUBACK
+        UNSUBACK,
+        // The AUTH with which the broker goes on with a re-authentication. A connection has one
+        // at a time, so these waits have no identifier.
+        AUTH
     }
 
     // Nanoseconds; converting once also rejects a duration too long for nanosecond arithmetic.

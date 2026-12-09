@@ -37,33 +37,41 @@ import java.util.Optional;
 /// protocol each fail only their attempt, with [MqttConnectException]. Whether the client then
 /// reconnects follows its [ReconnectPolicy], as after a failure of its credentials supplier.
 ///
+/// [MqttClient#reauthenticate()] authenticates an established connection again, with an
+/// exchange of its own that begins with [#begin()] as well: an AUTH packet carries the data of
+/// [Exchange#first()] to the broker, and [Exchange#accepted(Input)] gets the AUTH packet with
+/// which the broker completes the re-authentication. The connection timeout does not bound
+/// these calls; the client interrupts the one that runs when the connection ends or the client
+/// begins to disconnect. What a failure does then is described there.
+///
 /// MQTT 3.1.1 has no enhanced authentication; see
 /// [MqttClientBuilder#enhancedAuthentication(String, EnhancedAuthentication)].
 @FunctionalInterface
 public interface EnhancedAuthentication {
 
-    /// Begins the exchange of one connection attempt. The exchange holds what the method has to
-    /// remember between its steps.
+    /// Begins the exchange of one connection attempt or of one re-authentication. The exchange
+    /// holds what the method has to remember between its steps.
     ///
     /// @return
     ///   the exchange that authenticates the client
     /// @throws Exception
-    ///   if the exchange cannot begin, which fails the attempt
+    ///   if the exchange cannot begin, which fails the attempt or the re-authentication
     Exchange begin() throws Exception;
 
     /// One authentication of the client: the state of the method between its steps. The client
-    /// lets go of an exchange when it ends, whether the broker accepted the connection or the
-    /// attempt failed, and tells the exchange of neither.
+    /// lets go of an exchange when it ends, whether the broker accepted the authentication or
+    /// it failed, and tells the exchange of neither.
     @FunctionalInterface
     interface Exchange {
 
-        /// Gives the authentication data that the CONNECT carries.
+        /// Gives the authentication data that the CONNECT carries, or the AUTH packet that
+        /// begins a re-authentication.
         ///
         /// @return
-        ///   the authentication data, of at most 65535 bytes, or empty for a CONNECT without
+        ///   the authentication data, of at most 65535 bytes, or empty for a packet without
         ///   Authentication Data; an array of length zero is data of no bytes
         /// @throws Exception
-        ///   if the exchange cannot go on, which fails the attempt
+        ///   if the exchange cannot go on, which fails the attempt or the re-authentication
         Optional<byte[]> first() throws Exception;
 
         /// Answers an AUTH packet with which the broker continues the authentication. This
@@ -76,18 +84,20 @@ public interface EnhancedAuthentication {
         ///   the authentication data of the AUTH packet that answers the broker, of at most
         ///   65535 bytes, or empty for one without Authentication Data
         /// @throws Exception
-        ///   if the exchange cannot go on, which fails the attempt
+        ///   if the exchange cannot go on, which fails the attempt or the re-authentication
         default Optional<byte[]> answer(Input input) throws Exception {
             throw new UnsupportedOperationException("The authentication answers no AUTH packet");
         }
 
-        /// Checks what the broker sent as it accepted the connection, as a method does that
-        /// has the broker prove itself. This implementation checks nothing.
+        /// Checks what the broker sent as it accepted the authentication, as a method does
+        /// that has the broker prove itself. This implementation checks nothing.
         ///
         /// @param input
-        ///   what the broker sent in the CONNACK
+        ///   what the broker sent in the CONNACK, or in the AUTH packet that completes a
+        ///   re-authentication
         /// @throws Exception
         ///   if the client must not use the connection, which closes it and fails the attempt
+        ///   or the re-authentication
         default void accepted(Input input) throws Exception {
         }
     }

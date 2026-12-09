@@ -217,8 +217,19 @@ final class ConnectionEstablishment {
     /// carries no Reason String and no User Property. Only for a client with an Authentication
     /// Method.
     Packet.Auth answer(byte @Nullable [] data) {
+        return auth(ReasonCode.CONTINUE_AUTHENTICATION, data);
+    }
+
+    /// The AUTH with which the client begins a re-authentication of its established connection
+    /// (MQTT 5.0 section 4.12.1), with the authentication `data` that the exchange begins with
+    /// unless that is null. Like [#answer] otherwise.
+    Packet.Auth reauthenticate(byte @Nullable [] data) {
+        return auth(ReasonCode.RE_AUTHENTICATE, data);
+    }
+
+    private Packet.Auth auth(ReasonCode reasonCode, byte @Nullable [] data) {
         return new Packet.Auth(
-                ReasonCode.CONTINUE_AUTHENTICATION,
+                reasonCode,
                 new Properties(authentication(requireNonNull(authenticationMethod), data))
         );
     }
@@ -227,14 +238,33 @@ final class ConnectionEstablishment {
     /// with an Authentication Method, or null if the AUTH continues the authentication of that
     /// method. An AUTH without a method counts as one of another method.
     @Nullable PacketDecodeException violationOf(Packet.Auth auth) {
-        String named = text(auth.properties(), PropertyId.AUTHENTICATION_METHOD).orElse(null);
-        if (!requireNonNull(authenticationMethod).equals(named)) {
+        if (!namesMethod(auth)) {
             return protocolError("AUTH with another Authentication Method than the CONNECT");
         }
         if (auth.reasonCode() != ReasonCode.CONTINUE_AUTHENTICATION) {
             return protocolError("AUTH that does not continue the authentication");
         }
         return null;
+    }
+
+    /// What breaks the protocol in `auth`, which the broker sent in a re-authentication of the
+    /// established connection of a client with an Authentication Method, or null if the AUTH
+    /// continues the authentication of that method or completes it.
+    @Nullable PacketDecodeException violationOfRenewal(Packet.Auth auth) {
+        if (!namesMethod(auth)) {
+            return protocolError("AUTH with another Authentication Method than the CONNECT");
+        }
+        return switch (auth.reasonCode()) {
+            case CONTINUE_AUTHENTICATION, SUCCESS -> null;
+            default -> protocolError(
+                    "AUTH that neither continues nor completes the re-authentication"
+            );
+        };
+    }
+
+    private boolean namesMethod(Packet.Auth auth) {
+        String named = text(auth.properties(), PropertyId.AUTHENTICATION_METHOD).orElse(null);
+        return requireNonNull(authenticationMethod).equals(named);
     }
 
     /// The authentication data that `properties` carry, or null if they carry none.

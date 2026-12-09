@@ -514,14 +514,15 @@ public final class MqttClientBuilder {
         return this;
     }
 
-    /// How long the broker may take to answer SUBSCRIBE, UNSUBSCRIBE, and each stage of a QoS 1
-    /// or QoS 2 publication, measured from the completed write of the packet that needs the
-    /// answer. Expiry ends the connection with [java.util.concurrent.TimeoutException] as its
-    /// cause, and the reconnect policy applies as after other connection failures. The next
-    /// connection repeats an unanswered publication stage when it resumes a persistent session,
-    /// and an unanswered SUBSCRIBE in either kind of session. Other responses and PINGRESP do
-    /// not extend the deadline, and keep-alive does not change it, even when disabled.
-    /// Defaults to 60 seconds. Must be positive and no greater than 2147483647 milliseconds.
+    /// How long the broker may take to answer SUBSCRIBE, UNSUBSCRIBE, each stage of a QoS 1 or
+    /// QoS 2 publication, and each AUTH of a re-authentication, measured from the completed
+    /// write of the packet that needs the answer. Expiry ends the connection with
+    /// [java.util.concurrent.TimeoutException] as its cause, and the reconnect policy applies as
+    /// after other connection failures. The next connection repeats an unanswered publication
+    /// stage when it resumes a persistent session, and an unanswered SUBSCRIBE in either kind of
+    /// session. Other responses and PINGRESP do not extend the deadline, and keep-alive does not
+    /// change it, even when disabled. Defaults to 60 seconds. Must be positive and no greater
+    /// than 2147483647 milliseconds.
     ///
     /// @param value
     ///   how long the broker may take to answer

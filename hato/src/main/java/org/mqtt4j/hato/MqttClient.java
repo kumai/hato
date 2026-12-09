@@ -244,6 +244,44 @@ public interface MqttClient extends MqttPublisher, MqttSubscriber, AutoCloseable
     ///   a future that completes at the end of this client's work
     CompletableFuture<Void> terminated();
 
+    /// Authenticates the established connection again, once, with the authentication registered
+    /// by [MqttClientBuilder#enhancedAuthentication(String, EnhancedAuthentication)] (MQTT 5.0
+    /// section 4.12.1). The client begins a new exchange of that authentication, as for a
+    /// connection attempt, and the future completes when the exchange's
+    /// [accepted][EnhancedAuthentication.Exchange#accepted(EnhancedAuthentication.Input)] has
+    /// returned for the broker's acceptance. The client does this only on the connection that is
+    /// established at the call, never on a later one, and never on its own. Its other
+    /// operations go on meanwhile. The broker must support re-authentication.
+    ///
+    /// The client fails the future with [MqttConnectionLostException] when the connection of
+    /// the call has ended. Any other failure means that this call sent nothing to the broker and
+    /// did not end the connection: [IllegalStateException] after [#close()] or while an earlier
+    /// call for the connection is pending, which goes on; [UnsupportedOperationException] for a
+    /// client without an enhanced authentication; [MqttNotConnectedException] without an
+    /// established connection; [MqttCapacityException] at the limit of pending operations; or,
+    /// before the client sent anything, what the authentication threw, unchanged, or the
+    /// client's refusal of what it returned. An exception of one of these types that the
+    /// authentication throws itself, [MqttConnectionLostException] among them, cannot be told
+    /// from the client's own.
+    ///
+    /// Once the client has sent the beginning of the exchange, a failure of the
+    /// re-authentication ends the connection, and the broker may then publish the Will: a
+    /// failure of the exchange, a refusal of the broker, or the
+    /// [response timeout][MqttClientBuilder#responseTimeout(java.time.Duration)], which bounds
+    /// each wait for the broker's answer. The client reconnects as after any other lost
+    /// connection. A client that cannot authenticate again, such as an application's test
+    /// double, returns a future failed with [UnsupportedOperationException], as this default
+    /// method does.
+    ///
+    /// @return
+    ///   a future that completes when the application's exchange has accepted the broker's
+    ///   acceptance
+    default CompletableFuture<Void> reauthenticate() {
+        return CompletableFuture.failedFuture(
+                new UnsupportedOperationException("This client does not authenticate again")
+        );
+    }
+
     /// Takes a snapshot of what this client holds and has counted, which only the client can
     /// know; see [ClientStats]. The client collects it at one point, so its values agree with
     /// each other. Calling it often does not crowd the client. After the client is closed, the

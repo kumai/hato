@@ -48,6 +48,8 @@ import org.mqtt4j.hato.internal.log.Log;
 import org.mqtt4j.hato.internal.protocol.Packet;
 import org.mqtt4j.hato.internal.protocol.PacketCodec;
 import org.mqtt4j.hato.internal.protocol.Properties;
+import org.mqtt4j.hato.internal.protocol.Property;
+import org.mqtt4j.hato.internal.protocol.PropertyId;
 import org.mqtt4j.hato.internal.protocol.TopicCache;
 
 import static java.util.Objects.requireNonNull;
@@ -411,6 +413,43 @@ class ClientIoTest {
                 LongStream.rangeClosed(1, 132).filter(ticket -> ticket != 129).boxed().toList()
         );
         assertThat(events.tickets).containsExactlyElementsOf(transport.attempts);
+    }
+
+    @Test
+    void an_auth_keeps_its_reservation_when_regular_operations_fill_the_queue() {
+        // Arrange: an MQTT 5.0 connection whose regular sends wait behind its first write.
+        var io = new ClientIo(
+                URI.create("mqtt://localhost"),
+                "io-test",
+                16 * 1024 * 1024,
+                128,
+                0,
+                _ -> {
+                    var transport = new SingleWriteTransport();
+                    transports.add(transport);
+                    return transport;
+                },
+                CoreThreads.virtual(),
+                events,
+                PacketCodec.of(MqttVersion.V5),
+                MqttMessageAccess::payloadArray
+        );
+        batching.add(io);
+        io.open(1, Duration.ofSeconds(30));
+        for (int i = 1; i <= 128; i++) {
+            assertThat(io.send(1, i, subscribe(), null)).isEqualTo(ACCEPTED);
+        }
+
+        var auth = new Packet.Auth(
+                ReasonCode.RE_AUTHENTICATE,
+                new Properties(List.of(
+                        new Property.StringValue(PropertyId.AUTHENTICATION_METHOD, "METHOD")
+                ))
+        );
+
+        // Act & Assert
+        assertThat(io.send(1, 129, publish(), null)).isEqualTo(FULL);
+        assertThat(io.send(1, 130, auth, null)).isEqualTo(ACCEPTED);
     }
 
     @Test

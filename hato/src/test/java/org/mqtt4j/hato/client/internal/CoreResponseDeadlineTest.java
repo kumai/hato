@@ -41,8 +41,9 @@ class CoreResponseDeadlineTest {
 
     private final RecordingPort port = new RecordingPort();
 
+    // SessionCoreTest covers the AUTH of a re-authentication, which needs MQTT 5.0.
     @ParameterizedTest
-    @EnumSource(Kind.class)
+    @EnumSource(value = Kind.class, mode = EnumSource.Mode.EXCLUDE, names = "AUTH")
     void every_response_expires_from_write_completion_even_with_keep_alive_disabled(Kind kind) {
         // Arrange
         SessionCore sut = connected(true, false);
@@ -67,8 +68,9 @@ class CoreResponseDeadlineTest {
         assertThat(port.timers).isEmpty();
     }
 
+    // SessionCoreTest covers the AUTH of a re-authentication, which needs MQTT 5.0.
     @ParameterizedTest
-    @EnumSource(Kind.class)
+    @EnumSource(value = Kind.class, mode = EnumSource.Mode.EXCLUDE, names = "AUTH")
     void an_answer_before_the_write_notification_cannot_leave_a_stale_deadline(Kind kind) {
         // Arrange
         SessionCore sut = connected(true, false);
@@ -77,6 +79,7 @@ class CoreResponseDeadlineTest {
             case PUBACK, PUBREC, PUBCOMP -> port.accepted.getLast().packetId();
             case SUBACK -> ((Packet.Subscribe) port.sent.getLast()).packetId();
             case UNSUBACK -> ((Packet.Unsubscribe) port.sent.getLast()).packetId();
+            case AUTH -> throw new AssertionError("Not among the kinds of this test");
         };
 
         // Act
@@ -340,6 +343,7 @@ class CoreResponseDeadlineTest {
                     EMPTY
             );
             case UNSUBACK -> new Packet.UnsubAck(packetId, List.of(), EMPTY);
+            case AUTH -> throw new AssertionError("Not among the kinds of this test");
         };
     }
 

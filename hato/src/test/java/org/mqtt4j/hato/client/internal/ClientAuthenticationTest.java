@@ -1,7 +1,9 @@
 package org.mqtt4j.hato.client.internal;
 
+import java.io.IOException;
 import java.net.URI;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Optional;
@@ -29,12 +31,17 @@ import org.mqtt4j.hato.Disconnection;
 import org.mqtt4j.hato.EnhancedAuthentication;
 import org.mqtt4j.hato.EnhancedAuthentication.Exchange;
 import org.mqtt4j.hato.EnhancedAuthentication.Input;
+import org.mqtt4j.hato.MqttCapacityException;
 import org.mqtt4j.hato.MqttClient;
 import org.mqtt4j.hato.MqttClientBuilder;
 import org.mqtt4j.hato.MqttConnectException;
+import org.mqtt4j.hato.MqttConnectionLostException;
 import org.mqtt4j.hato.MqttCredentials;
 import org.mqtt4j.hato.MqttDelivery;
+import org.mqtt4j.hato.MqttMessage;
+import org.mqtt4j.hato.MqttNotConnectedException;
 import org.mqtt4j.hato.MqttVersion;
+import org.mqtt4j.hato.PublishResult;
 import org.mqtt4j.hato.PullSubscription;
 import org.mqtt4j.hato.Qos;
 import org.mqtt4j.hato.ReasonCode;
@@ -60,10 +67,11 @@ import static org.awaitility.Awaitility.await;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.mqtt4j.hato.internal.protocol.Properties.EMPTY;
 
-/// The first authentication of a client with an enhanced authentication, through the whole
-/// client: the calls of the application's exchange, what the client makes of what they return or
-/// throw, the calls never overlapping, and the reader of a transport that can pause. The rules of
-/// the packets themselves are those of `SessionCoreTest`.
+/// The first authentication of a client with an enhanced authentication, and the
+/// re-authentication of its established connection, through the whole client: the calls of the
+/// application's exchange, what the client makes of what they return or throw, the calls never
+/// overlapping, and the reader of a transport that can pause. The rules of the packets themselves
+/// are those of `SessionCoreTest`.
 ///
 /// Each test runs with both ways in which the transports hand what they read to the client, as
 /// those of `ClientActorTest` do.
@@ -1022,6 +1030,506 @@ class ClientAuthenticationTest {
         }
     }
 
+    @Test
+    void a_reauthentication_runs_an_exchange_of_its_own_while_the_connection_goes_on()
+            throws Exception {
+        // Arrange: the exchange of the re-authentication records its steps, and a test holds
+        // the last one.
+        var steps = new LinkedBlockingQueue<String>();
+        var entered = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        EnhancedAuthentication authentication = renewedBy(() -> {
+            steps.add("begin");
+            return new Exchange() {
+                @Override
+                public Optional<byte[]> first() {
+                    steps.add("first");
+                    return Optional.of(bytes("again"));
+                }
+
+                @Override
+                public Optional<byte[]> answer(Input input) {
+                    steps.add("answer to " + text(input.data().orElse(null)));
+                    return input.data().map(data -> bytes("re: " + new String(data, UTF_8)));
+                }
+
+                @Override
+                public void accepted(Input input) {
+                    steps.add("accepted with " + text(input.data().orElse(null)));
+                    entered.countDown();
+                    waitFor(release);
+                }
+            };
+        });
+        try (MqttClient sut = builder(authentication).build()) {
+            ScriptTransport transport = connect(sut);
+
+            // Act & Assert: the AUTH that begins carries what the exchange began with, and
+            // every AUTH of the broker's that continues has an answer.
+            CompletableFuture<Void> renewed = sut.reauthenticate();
+            assertThat(transport.sent.poll(5, SECONDS))
+                    .isEqualTo(auth(ReasonCode.RE_AUTHENTICATE, bytes("again")));
+            transport.receive(challenge(bytes("who")));
+            assertThat(transport.sent.poll(5, SECONDS)).isEqualTo(challenge(bytes("re: who")));
+
+            // Act & Assert: the call waits for the exchange to accept the broker's last AUTH,
+            // and publications and subscriptions go on meanwhile.
+            transport.receive(auth(ReasonCode.SUCCESS, bytes("proof")));
+            assertThat(entered.await(5, SECONDS)).isTrue();
+            sut.publish(message(Qos.AT_MOST_ONCE)).get(5, SECONDS);
+            assertThat(transport.sent.poll(5, SECONDS)).isInstanceOf(Packet.Publish.class);
+            PullSubscription subscription =
+                    sut.subscribe(Subscribe.of(new TopicFilter("messages"), Qos.AT_MOST_ONCE));
+            grant(transport);
+            subscription.established().get(5, SECONDS);
+            assertThat(renewed).isNotDone();
+            release.countDown();
+            renewed.get(5, SECONDS);
+            assertThat(steps).containsExactly(
+                    "begin",
+                    "first",
+                    "answer to who",
+                    "accepted with proof"
+            );
+        } finally {
+            release.countDown();
+        }
+    }
+
+    @Test
+    void a_call_during_a_reauthentication_fails_and_a_call_after_it_begins_another()
+            throws Exception {
+        // Arrange: a test holds the first step of the first re-authentication.
+        var entered = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        var begun = new AtomicInteger();
+        EnhancedAuthentication authentication = renewedBy(() -> {
+            int exchange = begun.incrementAndGet();
+            return () -> {
+                if (exchange == 1) {
+                    entered.countDown();
+                    waitFor(release);
+                }
+                return Optional.of(bytes("exchange " + exchange));
+            };
+        });
+        try (MqttClient sut = builder(authentication).build()) {
+            ScriptTransport transport = connect(sut);
+            CompletableFuture<Void> first = sut.reauthenticate();
+            assertThat(entered.await(5, SECONDS)).isTrue();
+
+            // Act
+            CompletableFuture<Void> second = sut.reauthenticate();
+
+            // Assert: the first goes on.
+            assertThatThrownBy(() -> second.get(5, SECONDS))
+                    .cause()
+                    .isInstanceOf(IllegalStateException.class)
+                    .hasMessage("A re-authentication is under way");
+            release.countDown();
+            assertThat(transport.sent.poll(5, SECONDS))
+                    .isEqualTo(auth(ReasonCode.RE_AUTHENTICATE, bytes("exchange 1")));
+            transport.receive(auth(ReasonCode.SUCCESS, null));
+            first.get(5, SECONDS);
+            assertThat(begun).hasValue(1);
+
+            // Act & Assert: the connection takes the next call.
+            CompletableFuture<Void> third = sut.reauthenticate();
+            assertThat(transport.sent.poll(5, SECONDS))
+                    .isEqualTo(auth(ReasonCode.RE_AUTHENTICATE, bytes("exchange 2")));
+            transport.receive(auth(ReasonCode.SUCCESS, null));
+            third.get(5, SECONDS);
+        } finally {
+            release.countDown();
+        }
+    }
+
+    @Test
+    void a_client_without_an_enhanced_authentication_authenticates_nothing_again()
+            throws Exception {
+        // Arrange
+        MqttClient sut = MqttClient.builder()
+                .clientId("authentication-test")
+                .server(URI.create("mqtt://localhost:1883"))
+                .version(MqttVersion.V5)
+                .reconnectPolicy(ReconnectPolicy.disabled())
+                .timerScheduler(clock)
+                .transportFactory(_ -> new ScriptTransport(MqttVersion.V5, reads))
+                .build();
+        try (sut) {
+            // Act & Assert: the call has failed when it returns, and it names the missing
+            // authentication, not the missing connection.
+            assertThatThrownBy(() -> sut.reauthenticate().getNow(null))
+                    .cause()
+                    .isInstanceOf(UnsupportedOperationException.class)
+                    .hasMessage("This client has no enhanced authentication");
+        }
+
+        // Act & Assert: a closed client says that first.
+        assertThatThrownBy(() -> sut.reauthenticate().getNow(null))
+                .cause()
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessage("Client is closed");
+    }
+
+    @Test
+    void a_reauthentication_needs_a_connection_that_the_exchange_has_accepted() throws Exception {
+        // Arrange: a test holds the acceptance of the connection.
+        var entered = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        EnhancedAuthentication authentication = () -> new Exchange() {
+            @Override
+            public Optional<byte[]> first() {
+                return Optional.empty();
+            }
+
+            @Override
+            public void accepted(Input input) {
+                entered.countDown();
+                waitFor(release);
+            }
+        };
+        try (MqttClient sut = builder(authentication).build()) {
+            // Act & Assert: before the first attempt.
+            assertThatThrownBy(() -> sut.reauthenticate().getNow(null))
+                    .hasCauseInstanceOf(MqttNotConnectedException.class);
+
+            // Act & Assert: after the CONNACK, while the exchange has yet to accept it.
+            CompletableFuture<ConnAck> connected = sut.connect();
+            ScriptTransport transport = nextTransport();
+            assertThat(transport.sent.poll(5, SECONDS)).isInstanceOf(Packet.Connect.class);
+            transport.receive(accepting(null));
+            assertThat(entered.await(5, SECONDS)).isTrue();
+            assertThatThrownBy(() -> sut.reauthenticate().getNow(null))
+                    .hasCauseInstanceOf(MqttNotConnectedException.class);
+            release.countDown();
+            connected.get(5, SECONDS);
+            assertThat(transport.sent).isEmpty();
+        } finally {
+            release.countDown();
+        }
+    }
+
+    @Test
+    void publications_holding_every_operation_slot_cannot_refuse_a_reauthentication()
+            throws Exception {
+        // Arrange: a test holds the first step of the re-authentication.
+        var entered = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        EnhancedAuthentication authentication = renewedBy(() -> () -> {
+            entered.countDown();
+            waitFor(release);
+            return Optional.empty();
+        });
+        try (MqttClient sut = builder(authentication).build()) {
+            ScriptTransport transport = connect(sut);
+            var publications = new ArrayList<CompletableFuture<PublishResult>>();
+            for (int i = 0; i < 64; i++) {
+                publications.add(sut.publish(message(Qos.AT_LEAST_ONCE)));
+                assertThat(transport.sent.poll(5, SECONDS)).isInstanceOf(Packet.Publish.class);
+            }
+            assertThatThrownBy(() -> sut.publish(message(Qos.AT_LEAST_ONCE)).getNow(null))
+                    .hasCauseInstanceOf(MqttCapacityException.class);
+
+            // Act & Assert: the call has a slot of its own, and a second call beside it shares
+            // those of the publications.
+            CompletableFuture<Void> renewed = sut.reauthenticate();
+            assertThat(entered.await(5, SECONDS)).isTrue();
+            assertThatThrownBy(() -> sut.reauthenticate().getNow(null))
+                    .hasCauseInstanceOf(MqttCapacityException.class);
+            release.countDown();
+            assertThat(transport.sent.poll(5, SECONDS))
+                    .isEqualTo(auth(ReasonCode.RE_AUTHENTICATE, null));
+            transport.receive(auth(ReasonCode.SUCCESS, null));
+            renewed.get(5, SECONDS);
+            assertThat(publications).noneMatch(CompletableFuture::isDone);
+        } finally {
+            release.countDown();
+        }
+    }
+
+    @Test
+    void a_reauthentication_is_admitted_behind_publications_that_fill_the_command_queue()
+            throws Exception {
+        // Arrange: the actor is held while 64 publications wait for it with every shared slot.
+        var held = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        try (MqttClient sut = builder(renewedBy(() -> Optional::empty)).build()) {
+            ScriptTransport transport = connect(sut);
+            holdActor(transport, held, release);
+            var publications = new ArrayList<CompletableFuture<PublishResult>>();
+            for (int i = 0; i < 64; i++) {
+                publications.add(sut.publish(message(Qos.AT_MOST_ONCE)));
+            }
+
+            // Act: each of the three calls has a slot of its own.
+            CompletableFuture<ConnAck> connected = sut.connect();
+            CompletableFuture<Void> renewed = sut.reauthenticate();
+            CompletableFuture<Void> disconnected = sut.disconnect();
+            release.countDown();
+
+            // Assert: none fails on capacity; the disconnect ends the re-authentication.
+            connected.get(5, SECONDS);
+            disconnected.get(5, SECONDS);
+            for (CompletableFuture<PublishResult> publication : publications) {
+                publication.get(5, SECONDS);
+            }
+            assertThatThrownBy(() -> renewed.get(5, SECONDS))
+                    .hasCauseInstanceOf(MqttConnectionLostException.class);
+        } finally {
+            release.countDown();
+        }
+    }
+
+    @Test
+    void a_reauthentication_whose_connection_ends_before_the_client_takes_it_up_begins_nothing()
+            throws Exception {
+        // Arrange: the actor is held, and the connection ends behind it.
+        var held = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        var begun = new AtomicInteger();
+        EnhancedAuthentication authentication = () -> {
+            begun.incrementAndGet();
+            return Optional::empty;
+        };
+        try (MqttClient sut = builder(authentication).build()) {
+            ScriptTransport first = connect(sut);
+            holdActor(first, held, release);
+            first.receiver().onClosed(new IOException("connection lost"));
+
+            // Act: the call is admitted on the connection that the client still shows.
+            CompletableFuture<Void> renewed = sut.reauthenticate();
+            release.countDown();
+
+            // Assert
+            assertThatThrownBy(() -> renewed.get(5, SECONDS))
+                    .cause()
+                    .isInstanceOf(MqttConnectionLostException.class)
+                    .hasNoCause();
+            assertThat(begun).hasValue(1);
+
+            // Act & Assert: the next connection authenticates from its start, and no AUTH
+            // follows on it.
+            ScriptTransport second = connect(sut);
+            assertThat(begun).hasValue(2);
+            assertThat(second.sent).isEmpty();
+        } finally {
+            release.countDown();
+        }
+    }
+
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("startsThatFail")
+    void a_reauthentication_that_cannot_start_sends_nothing_and_leaves_the_connection(
+            EnhancedAuthentication failing,
+            Class<? extends Throwable> cause,
+            String message
+    ) throws Exception {
+        // Arrange
+        try (MqttClient sut = builder(renewedBy(failing)).build()) {
+            ScriptTransport transport = connect(sut);
+
+            // Act
+            CompletableFuture<Void> renewed = sut.reauthenticate();
+
+            // Assert: the failure reaches the application as it is.
+            assertThatThrownBy(() -> renewed.get(5, SECONDS))
+                    .cause()
+                    .isInstanceOf(cause)
+                    .hasMessage(message)
+                    .hasNoCause();
+            sut.publish(message(Qos.AT_MOST_ONCE)).get(5, SECONDS);
+            assertThat(transport.sent.poll(5, SECONDS)).isInstanceOf(Packet.Publish.class);
+            assertThat(transport.closed).isFalse();
+        }
+    }
+
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("answersThatFail")
+    void a_reauthentication_that_cannot_answer_writes_disconnect_0x80_and_closes_the_connection(
+            Exchange failing,
+            Class<? extends Throwable> cause
+    ) throws Exception {
+        // Arrange
+        try (MqttClient sut = builder(renewedBy(() -> failing)).build()) {
+            ScriptTransport transport = connect(sut);
+            CompletableFuture<Void> renewed = sut.reauthenticate();
+            assertThat(transport.sent.poll(5, SECONDS))
+                    .isEqualTo(auth(ReasonCode.RE_AUTHENTICATE, null));
+
+            // Act
+            transport.receive(challenge(null));
+
+            // Assert
+            assertThatThrownBy(() -> renewed.get(5, SECONDS))
+                    .cause()
+                    .isInstanceOf(MqttConnectionLostException.class)
+                    .cause()
+                    .isInstanceOf(cause);
+            assertThat(transport.sent.poll(5, SECONDS))
+                    .isEqualTo(new Packet.Disconnect(ReasonCode.UNSPECIFIED_ERROR, EMPTY));
+            await().until(() -> transport.closed);
+            assertThat(transport.sent).isEmpty();
+        }
+    }
+
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("endsOfAConnection")
+    void the_end_of_its_connection_interrupts_the_call_of_a_reauthentication(
+            String description,
+            Ending ending
+    ) throws Exception {
+        // Arrange: the first step of the re-authentication waits until it is interrupted.
+        var entered = new CountDownLatch(1);
+        var interrupted = new CountDownLatch(1);
+        var begun = new AtomicInteger();
+        EnhancedAuthentication authentication = () -> {
+            if (begun.incrementAndGet() != 2) {
+                return Optional::empty;
+            }
+            return () -> {
+                entered.countDown();
+                try {
+                    new CountDownLatch(1).await();
+                } catch (InterruptedException interruption) {
+                    interrupted.countDown();
+                    throw interruption;
+                }
+                return Optional.empty();
+            };
+        };
+        try (MqttClient sut = builder(authentication).build()) {
+            ScriptTransport transport = connect(sut);
+            CompletableFuture<Void> renewed = sut.reauthenticate();
+            assertThat(entered.await(5, SECONDS)).isTrue();
+
+            // Act
+            ending.end(sut, transport);
+
+            // Assert: what the interrupted call throws reaches nobody.
+            assertThat(interrupted.await(5, SECONDS)).isTrue();
+            assertThatThrownBy(() -> renewed.get(5, SECONDS))
+                    .cause()
+                    .isInstanceOf(MqttConnectionLostException.class)
+                    .satisfies(lost -> assertThat(lost.getCause() instanceof InterruptedException)
+                            .isFalse());
+            await().until(() -> transport.closed);
+            assertThat(transport.sent).noneMatch(Packet.Auth.class::isInstance);
+
+            // Act & Assert: the next connection authenticates from its start.
+            connect(sut);
+            assertThat(begun).hasValue(3);
+        }
+    }
+
+    static Stream<Arguments> endsOfAConnection() {
+        return Stream.of(
+                Arguments.of(
+                        "a lost connection",
+                        (Ending) (_, transport) ->
+                                transport.receiver().onClosed(new IOException("connection lost"))
+                ),
+                Arguments.of(
+                        "a DISCONNECT of the broker",
+                        (Ending) (_, transport) -> transport.receive(
+                                new Packet.Disconnect(ReasonCode.NOT_AUTHORIZED, EMPTY)
+                        )
+                ),
+                Arguments.of(
+                        "disconnect()",
+                        (Ending) (client, _) -> client.disconnect().get(5, SECONDS)
+                )
+        );
+    }
+
+    @FunctionalInterface
+    private interface Ending {
+        void end(MqttClient client, ScriptTransport transport) throws Exception;
+    }
+
+    @Test
+    @SuppressWarnings("try") // Closing while the call runs is the behavior under test.
+    void closing_the_client_interrupts_the_call_of_a_reauthentication() throws Exception {
+        // Arrange: the first step of the re-authentication waits until it is interrupted.
+        var entered = new CountDownLatch(1);
+        var interrupted = new CountDownLatch(1);
+        EnhancedAuthentication authentication = renewedBy(() -> () -> {
+            entered.countDown();
+            try {
+                new CountDownLatch(1).await();
+            } catch (InterruptedException interruption) {
+                interrupted.countDown();
+                throw interruption;
+            }
+            return Optional.empty();
+        });
+        try (MqttClient sut = builder(authentication).build()) {
+            connect(sut);
+            CompletableFuture<Void> renewed = sut.reauthenticate();
+            assertThat(entered.await(5, SECONDS)).isTrue();
+
+            // Act
+            sut.close();
+
+            // Assert
+            assertThat(interrupted.await(5, SECONDS)).isTrue();
+            assertThatThrownBy(() -> renewed.get(5, SECONDS))
+                    .hasCauseInstanceOf(MqttConnectionLostException.class);
+        }
+    }
+
+    @Test
+    void a_call_of_a_reauthentication_that_ignores_interruption_gives_nothing_to_what_follows()
+            throws Exception {
+        // Arrange: the first step of the re-authentication ignores its interruption.
+        var entered = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        var begun = new AtomicInteger();
+        EnhancedAuthentication authentication = () -> {
+            int exchange = begun.incrementAndGet();
+            return () -> {
+                if (exchange == 2) {
+                    entered.countDown();
+                    awaitIgnoringInterrupts(release);
+                    return Optional.of(bytes("expired"));
+                }
+                assertThat(Thread.currentThread().isInterrupted()).isFalse();
+                return Optional.of(bytes("exchange " + exchange));
+            };
+        };
+        try (MqttClient sut = builder(authentication).build()) {
+            ScriptTransport first = connect(sut);
+            CompletableFuture<Void> renewed = sut.reauthenticate();
+            assertThat(entered.await(5, SECONDS)).isTrue();
+
+            // Act: the connection ends while the call still runs, and the next attempt begins.
+            first.receiver().onClosed(new IOException("connection lost"));
+            assertThatThrownBy(() -> renewed.get(5, SECONDS))
+                    .hasCauseInstanceOf(MqttConnectionLostException.class);
+            CompletableFuture<ConnAck> connected = sut.connect();
+            await().pollInterval(Duration.ofMillis(1))
+                    .until(() -> scheduler.pendingTaskCount() == 1);
+            assertThat(begun).hasValue(2);
+            assertThat(transports).isEmpty();
+            release.countDown();
+
+            // Assert: the attempt begins its own exchange once the call has returned, and what
+            // that call returned goes nowhere.
+            ScriptTransport second = nextTransport();
+            assertThat(second.sent.poll(5, SECONDS)).isInstanceOfSatisfying(
+                    Packet.Connect.class,
+                    connect -> assertThat(authenticationOf(connect.properties()))
+                            .isEqualTo(authentication(bytes("exchange 3")))
+            );
+            second.receive(accepting(null));
+            connected.get(5, SECONDS);
+            assertThat(first.sent).isEmpty();
+            assertThat(second.sent).isEmpty();
+        } finally {
+            release.countDown();
+        }
+    }
+
     /// A builder of an MQTT 5.0 client that authenticates with [#METHOD] through
     /// `authentication`, over scripted transports that speak MQTT 5.0, with a connection deadline
     /// of 30 seconds on the tests' clock.
@@ -1040,6 +1548,51 @@ class ClientAuthenticationTest {
                     transports.add(transport);
                     return transport;
                 });
+    }
+
+    /// An authentication whose first exchange, that of the connection attempt, begins without
+    /// data and accepts the connection at once, and whose later ones `renewal` begins.
+    private static EnhancedAuthentication renewedBy(EnhancedAuthentication renewal) {
+        var begun = new AtomicInteger();
+        return () -> begun.getAndIncrement() == 0 ? Optional::empty : renewal.begin();
+    }
+
+    /// Establishes a connection of `client`, whose exchange answers no AUTH, and returns its
+    /// transport, which has nothing left of what the client sent.
+    private ScriptTransport connect(MqttClient client) throws Exception {
+        CompletableFuture<ConnAck> connected = client.connect();
+        ScriptTransport transport = nextTransport();
+        assertThat(transport.sent.poll(5, SECONDS)).isInstanceOf(Packet.Connect.class);
+        transport.receive(accepting(null));
+        connected.get(5, SECONDS);
+        return transport;
+    }
+
+    /// Holds the actor thread at its next event, which a PINGRESP on `transport` gives it, until
+    /// `release`.
+    private void holdActor(
+            ScriptTransport transport,
+            CountDownLatch held,
+            CountDownLatch release
+    ) throws InterruptedException {
+        beforeActorTime = () -> {
+            beforeActorTime = () -> { };
+            held.countDown();
+            waitFor(release);
+        };
+        // The actor reads the clock for each received packet; the session ignores this PINGRESP.
+        transport.receiveForActor(new Packet.PingResp());
+        assertThat(held.await(5, SECONDS)).isTrue();
+    }
+
+    /// An AUTH of the tests' method with `reasonCode`, and with `data` unless that is null.
+    private static Packet.Auth auth(ReasonCode reasonCode, byte @Nullable [] data) {
+        return new Packet.Auth(reasonCode, authentication(data));
+    }
+
+    /// A publication of one byte to `messages`.
+    private static MqttMessage message(Qos qos) {
+        return MqttMessage.of(new Topic("messages"), new byte[] {1}, qos, false);
     }
 
     private ScriptTransport nextTransport() throws InterruptedException {

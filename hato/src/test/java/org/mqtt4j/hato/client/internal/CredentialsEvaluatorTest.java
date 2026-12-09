@@ -96,6 +96,55 @@ class CredentialsEvaluatorTest {
         }
     }
 
+    @Test
+    void a_result_that_the_actor_has_not_taken_when_its_requester_ends_is_dropped()
+            throws Exception {
+        // Arrange: the call has returned, and its result waits for the actor.
+        var ready = new CountDownLatch(1);
+        var renewing = new Reauthentication(1, () -> true);
+        try (var sut = new CredentialsEvaluator(
+                "credentials-test",
+                null,
+                () -> Optional::empty,
+                ready::countDown,
+                () -> { }
+        )) {
+            sut.authenticate(renewing, AuthenticationCall.FIRST, null);
+            assertThat(ready.await(5, SECONDS)).isTrue();
+
+            // Act
+            sut.cancel(renewing);
+
+            // Assert
+            assertThat(sut.take()).isNull();
+        }
+    }
+
+    @Test
+    void a_result_stays_for_the_actor_when_another_requester_ends() throws Exception {
+        // Arrange
+        var ready = new CountDownLatch(1);
+        var renewing = new Reauthentication(1, () -> true);
+        try (var sut = new CredentialsEvaluator(
+                "credentials-test",
+                null,
+                () -> Optional::empty,
+                ready::countDown,
+                () -> { }
+        )) {
+            sut.authenticate(renewing, AuthenticationCall.FIRST, null);
+            assertThat(ready.await(5, SECONDS)).isTrue();
+
+            // Act
+            sut.cancel(new ConnectionAttempt(2));
+
+            // Assert
+            CredentialsEvaluator.Result result = sut.take();
+            assertThat(result).isNotNull();
+            assertThat(result.requester()).isSameAs(renewing);
+        }
+    }
+
     private static void awaitIgnoringInterrupts(CountDownLatch latch) {
         boolean interrupted = false;
         try {

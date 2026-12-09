@@ -8,6 +8,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.OptionalInt;
 import java.util.concurrent.TimeoutException;
+import java.util.function.BooleanSupplier;
 
 import org.jspecify.annotations.Nullable;
 
@@ -21,6 +22,7 @@ import org.mqtt4j.hato.MqttConnectException;
 import org.mqtt4j.hato.MqttConnectionLostException;
 import org.mqtt4j.hato.MqttCredentials;
 import org.mqtt4j.hato.MqttMessage;
+import org.mqtt4j.hato.MqttNotConnectedException;
 import org.mqtt4j.hato.MqttProtocolException;
 import org.mqtt4j.hato.MqttSubscriptionRefusedException;
 import org.mqtt4j.hato.MqttVersion;
@@ -123,12 +125,13 @@ final class SessionCore {
 
         void evaluateCredentials(ConnectionAttempt attempt);
 
-        /// Has the application make `call` of the authentication of `attempt`, with the
+        /// Has the application make `call` of the authentication of `requester`, with the
         /// authentication `data` of the broker's packet that the call answers, null for none.
-        /// [SessionCore#authentication] then reports what the call gave. Called only for a
-        /// client with an Authentication Method.
+        /// [SessionCore#authentication] then reports what the call gave for an attempt, and
+        /// [SessionCore#reauthentication] for a re-authentication. Called only for a client with
+        /// an Authentication Method.
         void authenticate(
-                ConnectionAttempt attempt,
+                Requester requester,
                 AuthenticationCall call,
                 byte @Nullable [] data
         );
@@ -137,8 +140,9 @@ final class SessionCore {
         /// authentication of the attempt ends otherwise than with the application accepting the
         /// connection: a call of the application's that the attempt waits for is interrupted and
         /// its result dropped, and the application's exchange is let go. An attempt may call it
-        /// more than once.
-        void cancelCalls(ConnectionAttempt attempt);
+        /// more than once. A re-authentication calls it likewise when it goes on no more: the
+        /// broker does not take its first data, or its connection writes DISCONNECT, or ends.
+        void cancelCalls(Requester requester);
 
         void openTransport(long generation, Duration timeout);
 
@@ -868,8 +872,8 @@ final class SessionCore {
 
     void connect(ConnectionAttempt attempt, long now) {
         eventTime = now;
-        // Reporting a violation is the client's own disconnect, not a pending disconnect().
-        boolean reporting = current.violation != null;
+        // Reporting a failure is the client's own disconnect, not a pending disconnect().
+        boolean reporting = current.reported != null;
         if (state == State.CLOSED || (state == State.DISCONNECTING && !reporting)) {
             if (attempt.operation != 0) {
                 port.complete(
@@ -891,7 +895,7 @@ final class SessionCore {
         if (attempt.operation != 0) {
             request.awaitConnection(attempt.operation);
         }
-        // The standing request decides what follows a connection that ends for a violation.
+        // The standing request decides what follows a connection that ends for what it reports.
         if (state == State.CONNECTING || reporting) {
             return;
         }
@@ -1048,6 +1052,149 @@ final class SessionCore {
         }
     }
 
+    /// Begins a re-authentication of the established connection for the reauthenticate() call
+    /// `operation` (MQTT 5.0 section 4.12.1), which completes once the application has accepted
+    /// the AUTH with which the broker completes it. A connection has one re-authentication at a
+    /// time, and one that writes DISCONNECT begins none. Publications, subscriptions and the
+    /// keep-alive go on meanwhile. Only for a client with an Authentication Method.
+    ///
+    /// To the application a re-authentication lasts until the future of its call has completed,
+    /// which `completed` tells for this call. The core ends it before that, so the one that the
+    /// connection ended last counts as under way until then.
+    void reauthenticate(long operation, BooleanSupplier completed) {
+        Reauthentication ended = current.renewed;
+        if (state != State.CONNECTED) {
+            port.complete(operation, null, new MqttNotConnectedException());
+        } else if (current.renewing != null
+                || (ended != null && !ended.completed.getAsBoolean())) {
+            port.complete(
+                    operation,
+                    null,
+                    new IllegalStateException("A re-authentication is under way")
+            );
+        } else {
+            current.renewing = new Reauthentication(operation, completed);
+            call(AuthenticationCall.FIRST, null);
+        }
+    }
+
+    private void call(AuthenticationCall call, byte @Nullable [] data) {
+        current.renewalCall = call;
+        port.authenticate(requireNonNull(current.renewing), call, data);
+    }
+
+    /// Takes what the call of the application's authentication gave that the re-authentication
+    /// `renewing` waits for: the authentication `data` that it returned, null for none, or its
+    /// `failure`. The first call sends the AUTH that begins the re-authentication, an answer goes
+    /// to the broker in an AUTH, and the acceptance completes the reauthenticate() call.
+    ///
+    /// Until the client has sent its first AUTH, the broker knows nothing of the
+    /// re-authentication: a first call that fails, or whose data no AUTH can carry to the
+    /// broker, fails the reauthenticate() call with that failure and leaves the connection as
+    /// it is. From then on a failure ends the connection, with a DISCONNECT that lets the broker
+    /// publish the Will.
+    void reauthentication(
+            Reauthentication renewing,
+            byte @Nullable [] data,
+            @Nullable Throwable failure,
+            long now
+    ) {
+        eventTime = now;
+        AuthenticationCall returned = current.renewalCall;
+        if (current.renewing != renewing || returned == null) {
+            return;
+        }
+        current.renewalCall = null;
+        switch (returned) {
+            case FIRST -> {
+                if (failure != null) {
+                    endRenewal(failure);
+                    return;
+                }
+                Packet.Auth auth = establishment.reauthenticate(data);
+                IllegalArgumentException refusal = unsendable(auth);
+                if (refusal != null) {
+                    // The exchange that the call began ends with its re-authentication.
+                    port.cancelCalls(renewing);
+                    endRenewal(refusal);
+                } else {
+                    sendAuth(auth);
+                }
+            }
+            case ANSWER -> {
+                if (failure != null) {
+                    report(failure, ReasonCode.UNSPECIFIED_ERROR);
+                    return;
+                }
+                Packet.Auth auth = establishment.answer(data);
+                IllegalArgumentException refusal = unsendable(auth);
+                if (refusal != null) {
+                    report(refusal, ReasonCode.UNSPECIFIED_ERROR);
+                } else {
+                    sendAuth(auth);
+                }
+            }
+            case ACCEPTED -> {
+                if (failure != null) {
+                    report(failure, ReasonCode.UNSPECIFIED_ERROR);
+                } else {
+                    endRenewal(null);
+                }
+            }
+        }
+    }
+
+    // Why the client cannot send `auth`, whose size the application decides, or null if it can:
+    // the broker takes no packet of its size.
+    private @Nullable IllegalArgumentException unsendable(Packet.Auth auth) {
+        int limit = requireNonNull(current.ack).maximumPacketSize();
+        return PacketCodec.of(version).size(auth) > limit
+                ? new IllegalArgumentException(
+                        "Authentication data exceeds the broker's Maximum Packet Size"
+                )
+                : null;
+    }
+
+    // Sends `auth` of the re-authentication, which then waits for the broker's next AUTH, from
+    // the hand-over to the send on: the broker may answer before the write is reported. The
+    // response deadline counts from the completed write. An AUTH takes reserved send room, and
+    // one without room overloads the connection.
+    private void sendAuth(Packet.Auth auth) {
+        long ticket = ++nextTicket;
+        if (sendRequired(ticket, auth)) {
+            current.awaitingAuth = true;
+            current.responses.add(ticket, ResponseDeadlines.Kind.AUTH, 0);
+        }
+    }
+
+    /// Takes the AUTH that the re-authentication of the connection waits for. One that continues
+    /// the authentication goes to the application, whose answer the client sends back in an
+    /// AUTH; one that completes it goes to the application too, which accepts it.
+    private void renewed(Packet.Auth auth) {
+        current.awaitingAuth = false;
+        current.responses.answered(ResponseDeadlines.Kind.AUTH, 0);
+        PacketDecodeException violation = establishment.violationOfRenewal(auth);
+        if (violation != null) {
+            failed(generation, violation);
+            return;
+        }
+        call(
+                auth.reasonCode() == ReasonCode.SUCCESS
+                        ? AuthenticationCall.ACCEPTED
+                        : AuthenticationCall.ANSWER,
+                ConnectionEstablishment.authenticationData(auth.properties())
+        );
+    }
+
+    // Ends the re-authentication of the connection, which goes on, and completes its
+    // reauthenticate() call, with `failure` unless that is null.
+    private void endRenewal(@Nullable Throwable failure) {
+        Reauthentication renewing = requireNonNull(current.renewing);
+        current.renewing = null;
+        current.renewed = renewing;
+        port.complete(renewing.operation, null, failure);
+    }
+
     private void sendConnect() {
         if (current.transportConnected
                 && credentialsReady
@@ -1125,6 +1272,11 @@ final class SessionCore {
             // An MQTT 5.0 broker ends the connection with a reason, which decides whether the
             // client reconnects. MQTT 3.1.1 brokers never send DISCONNECT.
             failed(connection, brokerDisconnect(ending));
+        } else if (packet instanceof Packet.Auth auth && current.awaitingAuth) {
+            // Any other AUTH breaks the protocol below: one without a re-authentication, one
+            // that arrives before the answer to the one before, and one after the AUTH that
+            // completed the re-authentication.
+            renewed(auth);
         } else {
             failed(connection, protocolError("Unexpected " + packet.getClass().getSimpleName()));
         }
@@ -1363,11 +1515,11 @@ final class SessionCore {
             drainDeferred();
         }
         if (ticket == current.disconnectTicket) {
-            PacketDecodeException violation = current.violation;
-            if (violation != null) {
+            Throwable reported = current.reported;
+            if (reported != null) {
                 // This DISCONNECT lets the broker publish the Will, so it cannot also satisfy a
                 // disconnect() requested meanwhile; the end fails that call.
-                end(violation, EndReason.CONNECTION_FAILURE);
+                end(reported, EndReason.CONNECTION_FAILURE);
                 return;
             }
             // Only a connection that the attempt gave up has its DISCONNECT written with a
@@ -1676,14 +1828,15 @@ final class SessionCore {
     }
 
     /// Tells an MQTT 5.0 broker why the client ends the established connection: DISCONNECT with
-    /// the reason code of `violation`, which the client found in what the broker sent (MQTT 5.0
-    /// section 4.13). Nothing else is sent after it, as during a requested disconnect, but the
+    /// `reason`, for `cause`, which is a violation that the client found in what the broker sent
+    /// (MQTT 5.0 section 4.13), or the failure of the application's re-authentication (section
+    /// 4.12.1). Nothing else is sent after it, as during a requested disconnect, but the
     /// application's connection request stands. The completed write, its deadline, a full or
-    /// closed send queue, or any other failure ends the connection with `violation`.
-    private void reportViolation(PacketDecodeException violation) {
-        current.violation = violation;
+    /// closed send queue, or any other failure ends the connection with `cause`.
+    private void report(Throwable cause, ReasonCode reason) {
+        current.reported = cause;
         state = State.DISCONNECTING;
-        beginDisconnect(violation.reasonCode());
+        beginDisconnect(reason);
     }
 
     private void beginDisconnect(ReasonCode reason) {
@@ -1695,6 +1848,14 @@ final class SessionCore {
         port.cancel(Timer.PING);
         port.cancel(Timer.STABLE);
         port.cancel(Timer.RESPONSE);
+        Reauthentication renewing = current.renewing;
+        if (renewing != null) {
+            // A connection that writes DISCONNECT goes on with no re-authentication: what a
+            // call returns from now on counts for nothing, and no further AUTH or DISCONNECT
+            // follows. The end of the connection fails the reauthenticate() call.
+            current.renewalCall = null;
+            port.cancelCalls(renewing);
+        }
         current.disconnectTicket = ++nextTicket;
         port.schedule(generation, Timer.DISCONNECT, timeout);
         sendRequired(current.disconnectTicket, new Packet.Disconnect(reason, properties));
@@ -1739,17 +1900,18 @@ final class SessionCore {
             }
             return;
         }
-        PacketDecodeException reported = current.violation;
+        Throwable reported = current.reported;
         if (reported != null) {
-            // While the DISCONNECT that reports a violation is written, more of the same input
-            // changes nothing; any other failure closes the connection at once, as the first.
+            // While the DISCONNECT that reports a failure is written, more input that breaks the
+            // protocol changes nothing; any other failure closes the connection at once, as the
+            // first.
             if (!(cause instanceof PacketDecodeException)) {
                 end(reported, EndReason.CONNECTION_FAILURE);
             }
         } else if (cause instanceof PacketDecodeException violation
                 && version == MqttVersion.V5
                 && state == State.CONNECTED) {
-            reportViolation(violation);
+            report(violation, violation.reasonCode());
         } else {
             end(cause, EndReason.CONNECTION_FAILURE);
         }
@@ -1761,9 +1923,9 @@ final class SessionCore {
         if (connection != generation || !connectionActive()) {
             return;
         }
-        // While the DISCONNECT that reports a violation is written, the violation stays the
+        // While the DISCONNECT that reports a failure is written, that failure stays the
         // connection's cause, so the overload does not end it.
-        if (current.violation == null) {
+        if (current.reported == null) {
             overloads[cause.ordinal()]++;
         }
         failed(connection, failure);
@@ -1802,7 +1964,9 @@ final class SessionCore {
         if (cause != null) {
             cause = published(cause);
         }
-        if (cause instanceof MqttBrokerDisconnectException ending
+        // What the client reported is its own finding, whatever the application threw.
+        if (ended.reported == null
+                && cause instanceof MqttBrokerDisconnectException ending
                 && ending.reasonCode() == ReasonCode.SESSION_TAKEN_OVER) {
             takenOver = true;
         }
@@ -1880,7 +2044,7 @@ final class SessionCore {
         }
         boolean retry = reason == EndReason.CONNECTION_FAILURE
                 && !shutdownRequested
-                && request.retries(cause);
+                && request.retries(cause, ended.reported != null);
         boolean permanent = reason == EndReason.CLIENT_CLOSE;
         Duration delay = null;
         if (retry) {
@@ -1951,6 +2115,12 @@ final class SessionCore {
         subscriptions.connectionEnded(permanent, cause);
         publications.connectionEnded(retry && !cleanStart, pendingFailure);
         receptions.connectionEnded();
+        Reauthentication renewing = ended.renewing;
+        if (renewing != null) {
+            // A re-authentication ends with its connection; no later connection takes it up.
+            port.cancelCalls(renewing);
+            port.complete(renewing.operation, null, pendingFailure);
+        }
         if (connecting != null) {
             if (!credentialsReady || authenticates) {
                 port.cancelCalls(connecting);
@@ -2156,9 +2326,26 @@ final class SessionCore {
         int topicAliasMaximum;
         // Set with the CONNACK: what the tokens of this connection's receptions share.
         @Nullable Origin origin;
-        // Set when the client found this violation in what an MQTT 5.0 broker sent, and writes
-        // DISCONNECT with its reason code before closing. It decides how the connection ends.
-        @Nullable PacketDecodeException violation;
+        // Set when the client writes a DISCONNECT that tells an MQTT 5.0 broker why it ends the
+        // connection, before closing: the violation that it found in what the broker sent, or
+        // the failure of the application's re-authentication. It decides how the connection
+        // ends.
+        @Nullable Throwable reported;
+        // The re-authentication of this connection that the core goes on with: from the
+        // reauthenticate() call that it takes up until it completes or fails that call, which
+        // it does with the connection at the latest.
+        @Nullable Reauthentication renewing;
+        // The re-authentication that the core ended last while this connection went on. The
+        // future of its call completes later, and it counts as under way until then.
+        @Nullable Reauthentication renewed;
+        // The call of the application's authentication that the re-authentication waits for.
+        // Null while it waits for an AUTH of the broker's, and once the connection writes
+        // DISCONNECT, from when the re-authentication goes on no more.
+        @Nullable AuthenticationCall renewalCall;
+        // Whether the re-authentication waits for an AUTH of the broker's: from when the client
+        // hands its own AUTH to the send until the broker's next AUTH arrives. A connection that
+        // writes DISCONNECT reads no more packets, so nothing clears it then.
+        boolean awaitingAuth;
         long stableDeadline;
         long pingTicket;
         long disconnectTicket;

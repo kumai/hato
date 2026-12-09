@@ -15,6 +15,8 @@ import java.util.Optional;
 import java.util.Random;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.stream.IntStream;
 import java.util.stream.Stream;
@@ -105,8 +107,14 @@ class SessionCoreTest {
     // The Authentication Method of the cores that authenticate.
     private static final String METHOD = "SCRAM-SHA-256";
 
+    // The future of a reauthenticate() call that has completed whenever the core asks.
+    private static final BooleanSupplier COMPLETED = () -> true;
+
     // The first attempt of a core that authenticates, which the results of its calls name.
     private final ConnectionAttempt authenticating = attempt(1);
+
+    // The core of establishedWithMethod.
+    private @Nullable SessionCore establishedCore;
 
     @Test
     void credentials_precede_transport_creation_and_connect_waits_for_the_transport() {
@@ -6287,7 +6295,815 @@ class SessionCoreTest {
                 AuthenticationCall.ACCEPTED,
                 AuthenticationCall.FIRST
         );
-        assertThat(port.calls.getLast().attempt()).isNotSameAs(authenticating);
+        assertThat(port.calls.getLast().requester()).isNotSameAs(authenticating);
+    }
+
+    @Test
+    void a_reauthentication_begins_an_exchange_whose_first_data_goes_to_the_broker() {
+        // Arrange
+        SessionCore sut = establishedWithMethod();
+        byte[] first = {1};
+
+        // Act & Assert: the application begins the exchange before anything is sent.
+        sut.reauthenticate(7, COMPLETED);
+        assertThat(port.calls).singleElement().satisfies(call -> {
+            assertThat(call.requester()).isInstanceOf(Reauthentication.class);
+            assertThat(call.call()).isEqualTo(AuthenticationCall.FIRST);
+            assertThat(call.data()).isNull();
+        });
+        assertThat(port.sent).isEmpty();
+
+        // Act & Assert: the AUTH names the method of the CONNECT and carries the data.
+        sut.reauthentication(renewing(), first, null, 0);
+        assertThat(port.sent).containsExactly(auth(ReasonCode.RE_AUTHENTICATE, first));
+        assertThat(port.results).doesNotContainKey(7L);
+        assertThat(sut.state()).isEqualTo(CONNECTED);
+    }
+
+    @Test
+    void a_reauthentication_without_first_data_sends_the_method_alone() {
+        // Arrange
+        SessionCore sut = establishedWithMethod();
+        Reauthentication renewing = renew(sut, 7);
+
+        // Act
+        sut.reauthentication(renewing, null, null, 0);
+
+        // Assert
+        assertThat(port.sent).containsExactly(auth(ReasonCode.RE_AUTHENTICATE, null));
+    }
+
+    @Test
+    void each_auth_of_the_broker_in_a_reauthentication_goes_to_the_application() {
+        // Arrange
+        SessionCore sut = establishedWithMethod();
+        Reauthentication renewing = renew(sut, 7);
+        sut.reauthentication(renewing, null, null, 0);
+        byte[] challenge = {1};
+        byte[] answer = {2};
+        byte[] last = {3};
+        port.calls.clear();
+        port.sent.clear();
+
+        // Act & Assert: the broker continues, and the answer goes back in an AUTH.
+        sut.received(1, challenge(challenge), 0, 0);
+        assertThat(port.calls)
+                .containsExactly(new Call(renewing, AuthenticationCall.ANSWER, challenge));
+        assertThat(port.sent).isEmpty();
+        sut.reauthentication(renewing, answer, null, 0);
+        assertThat(port.sent)
+                .containsExactly(auth(ReasonCode.CONTINUE_AUTHENTICATION, answer));
+
+        // Act & Assert: a round without data on either side.
+        sut.received(1, challenge(null), 0, 0);
+        assertThat(port.calls).last()
+                .isEqualTo(new Call(renewing, AuthenticationCall.ANSWER, null));
+        sut.reauthentication(renewing, null, null, 0);
+        assertThat(port.sent).last().isEqualTo(auth(ReasonCode.CONTINUE_AUTHENTICATION, null));
+
+        // Act & Assert: the broker completes, which the application accepts before the call of
+        // reauthenticate() completes.
+        sut.received(1, auth(ReasonCode.SUCCESS, last), 0, 0);
+        assertThat(port.calls).last()
+                .isEqualTo(new Call(renewing, AuthenticationCall.ACCEPTED, last));
+        assertThat(port.results).doesNotContainKey(7L);
+        sut.reauthentication(renewing, null, null, 0);
+        assertThat(requireNonNull(port.results.get(7L))).isEqualTo(new Result(null, null));
+        assertThat(port.sent).hasSize(2);
+        assertThat(port.cancellations).isEmpty();
+        assertThat(sut.state()).isEqualTo(CONNECTED);
+    }
+
+    @Test
+    void a_connection_takes_another_reauthentication_once_the_one_before_has_completed() {
+        // Arrange
+        SessionCore sut = establishedWithMethod();
+        Reauthentication earlier = renew(sut, 7);
+        sut.reauthentication(earlier, null, null, 0);
+        sut.received(1, auth(ReasonCode.SUCCESS, null), 0, 0);
+        sut.reauthentication(earlier, null, null, 0);
+        port.calls.clear();
+
+        // Act
+        sut.reauthenticate(8, COMPLETED);
+
+        // Assert
+        assertThat(port.calls).extracting(Call::call).containsExactly(AuthenticationCall.FIRST);
+        assertThat(port.results).doesNotContainKey(8L);
+    }
+
+    @ParameterizedTest(name = "while the re-authentication waits for {0}")
+    @MethodSource("reauthenticationSteps")
+    void a_second_reauthentication_fails_and_the_first_goes_on(
+            String description,
+            Consumer<SessionCoreTest> step
+    ) {
+        // Arrange
+        SessionCore sut = establishedWithMethod();
+        renew(sut, 7);
+        step.accept(this);
+        int calls = port.calls.size();
+        int sent = port.sent.size();
+
+        // Act
+        sut.reauthenticate(8, COMPLETED);
+
+        // Assert
+        assertThat(requireNonNull(port.results.get(8L)).failure())
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessage("A re-authentication is under way");
+        assertThat(port.calls).hasSize(calls);
+        assertThat(port.sent).hasSize(sent);
+        assertThat(port.cancellations).isEmpty();
+        assertThat(port.results).doesNotContainKey(7L);
+    }
+
+    @Test
+    void a_reauthentication_is_under_way_until_the_future_of_its_call_has_completed() {
+        // Arrange: the core has ended the re-authentication, whose future is not completed yet.
+        SessionCore sut = establishedWithMethod();
+        var completed = new AtomicBoolean();
+        sut.reauthenticate(7, completed::get);
+        Reauthentication earlier = renewing();
+        sut.reauthentication(earlier, null, null, 0);
+        sut.received(1, auth(ReasonCode.SUCCESS, null), 0, 0);
+        sut.reauthentication(earlier, null, null, 0);
+        assertThat(requireNonNull(port.results.get(7L))).isEqualTo(new Result(null, null));
+        port.calls.clear();
+        port.sent.clear();
+
+        // Act & Assert: a call meanwhile fails.
+        sut.reauthenticate(8, COMPLETED);
+        assertThat(requireNonNull(port.results.get(8L)).failure())
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessage("A re-authentication is under way");
+        assertThat(port.calls).isEmpty();
+        assertThat(port.sent).isEmpty();
+
+        // Act & Assert: the connection takes the next call once the future has completed.
+        completed.set(true);
+        sut.reauthenticate(9, COMPLETED);
+        assertThat(port.calls).extracting(Call::call).containsExactly(AuthenticationCall.FIRST);
+        assertThat(port.results).doesNotContainKey(9L);
+    }
+
+    /// What brings the re-authentication of [#core], which waits for its first call, to wait
+    /// for something else.
+    private static Stream<Arguments> reauthenticationSteps() {
+        Consumer<SessionCoreTest> begun = test -> { };
+        Consumer<SessionCoreTest> sent =
+                test -> test.core().reauthentication(test.renewing(), null, null, 0);
+        Consumer<SessionCoreTest> challenged = sent.andThen(
+                test -> test.core().received(1, challenge(null), 0, 0)
+        );
+        Consumer<SessionCoreTest> completed = sent.andThen(
+                test -> test.core().received(1, auth(ReasonCode.SUCCESS, null), 0, 0)
+        );
+        return Stream.of(
+                Arguments.of("its first data", begun),
+                Arguments.of("an AUTH of the broker", sent),
+                Arguments.of("an answer", challenged),
+                Arguments.of("the acceptance", completed)
+        );
+    }
+
+    @Test
+    void a_reauthentication_does_not_hold_other_packets() {
+        // Arrange
+        SessionCore sut = establishedWithMethod();
+        Reauthentication renewing = renew(sut, 7);
+        sut.reauthentication(renewing, null, null, 0);
+        port.sent.clear();
+
+        // Act
+        sut.publish(8, message());
+        sut.subscribe(9, subscription("a/#"));
+
+        // Assert
+        assertThat(port.publications).hasSize(1);
+        assertThat(port.sent).singleElement().isInstanceOf(Packet.Subscribe.class);
+    }
+
+    @Test
+    void a_reauthentication_begins_none_while_the_client_writes_disconnect() {
+        // Arrange
+        SessionCore sut = establishedWithMethod();
+        sut.disconnect(6);
+
+        // Act
+        sut.reauthenticate(7, COMPLETED);
+
+        // Assert
+        assertThat(requireNonNull(port.results.get(7L)).failure())
+                .isInstanceOf(MqttNotConnectedException.class);
+        assertThat(port.calls).isEmpty();
+    }
+
+    @Test
+    void a_failure_of_the_first_call_fails_the_reauthentication_alone() {
+        // Arrange
+        SessionCore sut = establishedWithMethod();
+        Reauthentication renewing = renew(sut, 7);
+        var failure = new MqttConnectionLostException();
+
+        // Act
+        sut.reauthentication(renewing, null, failure, 0);
+
+        // Assert: the client has sent nothing, and the connection takes the next call.
+        assertThat(requireNonNull(port.results.get(7L)).failure()).isSameAs(failure);
+        assertThat(port.sent).isEmpty();
+        assertThat(sut.state()).isEqualTo(CONNECTED);
+        sut.reauthenticate(8, COMPLETED);
+        assertThat(port.calls).last().satisfies(call -> {
+            assertThat(call.requester()).isNotSameAs(renewing);
+            assertThat(call.call()).isEqualTo(AuthenticationCall.FIRST);
+        });
+    }
+
+    @Test
+    void first_data_that_the_broker_does_not_take_fails_the_reauthentication_alone() {
+        // Arrange: the AUTH with one byte more than the broker takes.
+        var data = new byte[10];
+        int size = PacketCodec.of(MqttVersion.V5).size(auth(ReasonCode.RE_AUTHENTICATE, data));
+        SessionCore sut = establishedWithMethod(maximumPacketSize(size - 1));
+        Reauthentication renewing = renew(sut, 7);
+
+        // Act
+        sut.reauthentication(renewing, data, null, 0);
+
+        // Assert: the exchange that the call began is let go.
+        assertThat(requireNonNull(port.results.get(7L)).failure())
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage("Authentication data exceeds the broker's Maximum Packet Size");
+        assertThat(port.cancellations).containsExactly(renewing);
+        assertThat(port.sent).isEmpty();
+        assertThat(sut.state()).isEqualTo(CONNECTED);
+    }
+
+    @Test
+    void first_data_of_the_largest_auth_that_the_broker_takes_is_sent() {
+        // Arrange
+        var data = new byte[10];
+        Packet.Auth largest = auth(ReasonCode.RE_AUTHENTICATE, data);
+        SessionCore sut = establishedWithMethod(
+                maximumPacketSize(PacketCodec.of(MqttVersion.V5).size(largest))
+        );
+        Reauthentication renewing = renew(sut, 7);
+
+        // Act
+        sut.reauthentication(renewing, data, null, 0);
+
+        // Assert
+        assertThat(port.sent).containsExactly(largest);
+        assertThat(port.results).doesNotContainKey(7L);
+    }
+
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("laterFailures")
+    void a_failure_after_the_first_auth_writes_disconnect_0x80_and_ends_the_connection(
+            String description,
+            Consumer<SessionCoreTest> failing,
+            Class<? extends Throwable> cause
+    ) {
+        // Arrange: the broker takes the AUTH of the beginning, and no larger one.
+        int size = PacketCodec.of(MqttVersion.V5).size(auth(ReasonCode.RE_AUTHENTICATE, null));
+        SessionCore sut = establishedWithMethod(maximumPacketSize(size));
+        Reauthentication renewing = renew(sut, 7);
+        sut.reauthentication(renewing, null, null, 0);
+        port.sent.clear();
+
+        // Act
+        failing.accept(this);
+
+        // Assert: the DISCONNECT lets the broker publish the Will, and nothing follows it.
+        assertThat(port.sent)
+                .containsExactly(new Packet.Disconnect(ReasonCode.UNSPECIFIED_ERROR, EMPTY));
+        assertThat(port.results).doesNotContainKey(7L);
+        assertThat(port.ends).isEmpty();
+        sut.sent(1, port.ticket, 0);
+        assertThat(requireNonNull(port.results.get(7L)).failure())
+                .isInstanceOf(MqttConnectionLostException.class)
+                .cause()
+                .isInstanceOf(cause);
+        assertThat(port.ends).hasSize(1);
+    }
+
+    private static Stream<Arguments> laterFailures() {
+        Consumer<SessionCoreTest> challenged =
+                test -> test.core().received(1, challenge(null), 0, 0);
+        Consumer<SessionCoreTest> completed =
+                test -> test.core().received(1, auth(ReasonCode.SUCCESS, null), 0, 0);
+        return Stream.of(
+                Arguments.of(
+                        "an answer that fails",
+                        challenged.andThen(test -> test.core().reauthentication(
+                                test.renewing(),
+                                null,
+                                new IllegalStateException("bad challenge"),
+                                0
+                        )),
+                        IllegalStateException.class
+                ),
+                Arguments.of(
+                        "an answer that the broker does not take",
+                        challenged.andThen(test -> test.core().reauthentication(
+                                test.renewing(),
+                                new byte[1],
+                                null,
+                                0
+                        )),
+                        IllegalArgumentException.class
+                ),
+                Arguments.of(
+                        "an acceptance that fails",
+                        completed.andThen(test -> test.core().reauthentication(
+                                test.renewing(),
+                                null,
+                                new IOException("bad proof"),
+                                0
+                        )),
+                        IOException.class
+                )
+        );
+    }
+
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("endsInReauthentications")
+    void a_connection_that_ends_in_a_reauthentication_reconnects_as_who_ended_it_says(
+            String description,
+            Consumer<SessionCoreTest> ending,
+            SessionCore.State state
+    ) {
+        // Arrange: a client that reconnects, with a session that outlives its connections, has
+        // written the AUTH of the beginning.
+        SessionCore sut = establishedWithMethod(authenticatingCore(
+                Duration.ofHours(1),
+                false,
+                ReconnectBackoff.exponential(Duration.ofSeconds(1), Duration.ofSeconds(1))
+        ));
+        Reauthentication renewing = renew(sut, 7);
+        sut.reauthentication(renewing, null, null, 0);
+        sut.sent(1, port.ticket, 0);
+
+        // Act
+        ending.accept(this);
+
+        // Assert: no other client took the session, so a later client object may continue it.
+        assertThat(sut.state()).isEqualTo(state);
+        assertThat(sut.sessionState()).isPresent();
+    }
+
+    private static Stream<Arguments> endsInReauthentications() {
+        Consumer<SessionCoreTest> challenged =
+                test -> test.core().received(1, challenge(null), 0, 0);
+        Consumer<SessionCoreTest> completed =
+                test -> test.core().received(1, auth(ReasonCode.SUCCESS, null), 0, 0);
+        Consumer<SessionCoreTest> reported = test -> test.core().sent(1, test.port.ticket, 0);
+        return Stream.of(
+                Arguments.of(
+                        "an answer that fails with the exception of a broker's refusal",
+                        challenged.andThen(test -> test.core().reauthentication(
+                                test.renewing(),
+                                null,
+                                new MqttConnectException("refused elsewhere", ReasonCode.BANNED),
+                                0
+                        )).andThen(reported),
+                        RECONNECT_WAIT
+                ),
+                Arguments.of(
+                        "an acceptance that fails with the exception of a broker's DISCONNECT",
+                        completed.andThen(test -> test.core().reauthentication(
+                                test.renewing(),
+                                null,
+                                new MqttBrokerDisconnectException(
+                                        ReasonCode.SESSION_TAKEN_OVER,
+                                        null,
+                                        null
+                                ),
+                                0
+                        )).andThen(reported),
+                        RECONNECT_WAIT
+                ),
+                Arguments.of(
+                        "an AUTH that breaks the protocol",
+                        ((Consumer<SessionCoreTest>) test -> test.core().received(
+                                1,
+                                auth(ReasonCode.RE_AUTHENTICATE, null),
+                                0,
+                                0
+                        )).andThen(reported),
+                        RECONNECT_WAIT
+                ),
+                Arguments.of(
+                        "a broker that does not answer",
+                        (Consumer<SessionCoreTest>) test -> test.core().timer(
+                                1,
+                                RESPONSE,
+                                seconds(60)
+                        ),
+                        RECONNECT_WAIT
+                ),
+                Arguments.of(
+                        "a broker that refuses the re-authentication",
+                        (Consumer<SessionCoreTest>) test -> test.core().received(
+                                1,
+                                new Packet.Disconnect(ReasonCode.NOT_AUTHORIZED, EMPTY),
+                                0,
+                                0
+                        ),
+                        RECONNECT_WAIT
+                ),
+                Arguments.of(
+                        "a broker that keeps the client away",
+                        (Consumer<SessionCoreTest>) test -> test.core().received(
+                                1,
+                                new Packet.Disconnect(ReasonCode.ADMINISTRATIVE_ACTION, EMPTY),
+                                0,
+                                0
+                        ),
+                        DISCONNECTED
+                )
+        );
+    }
+
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("unawaitedAuths")
+    void an_auth_that_its_reauthentication_does_not_wait_for_breaks_the_protocol(
+            String description,
+            Consumer<SessionCoreTest> step
+    ) {
+        // Arrange
+        SessionCore sut = establishedWithMethod();
+        Reauthentication renewing = renew(sut, 7);
+        step.accept(this);
+        port.calls.clear();
+        port.sent.clear();
+
+        // Act
+        sut.received(1, challenge(null), 0, 0);
+
+        // Assert: the call that runs is interrupted.
+        assertThat(port.sent)
+                .containsExactly(new Packet.Disconnect(ReasonCode.PROTOCOL_ERROR, EMPTY));
+        assertThat(port.calls).isEmpty();
+        assertThat(port.cancellations).containsExactly(renewing);
+        sut.sent(1, port.ticket, 0);
+        assertThat(requireNonNull(port.results.get(7L)).failure())
+                .isInstanceOf(MqttConnectionLostException.class)
+                .cause()
+                .isInstanceOf(MqttProtocolException.class)
+                .hasMessage("Unexpected Auth");
+    }
+
+    private static Stream<Arguments> unawaitedAuths() {
+        Consumer<SessionCoreTest> begun = test -> { };
+        Consumer<SessionCoreTest> sent =
+                test -> test.core().reauthentication(test.renewing(), null, null, 0);
+        return Stream.of(
+                Arguments.of("before the first data", begun),
+                Arguments.of(
+                        "before the answer to the one before",
+                        sent.andThen(test -> test.core().received(1, challenge(null), 0, 0))
+                ),
+                Arguments.of(
+                        "after the AUTH that completed it",
+                        sent.andThen(test -> test.core().received(
+                                1,
+                                auth(ReasonCode.SUCCESS, null),
+                                0,
+                                0
+                        ))
+                )
+        );
+    }
+
+    @ParameterizedTest(name = "completed before: {0}")
+    @ValueSource(booleans = {false, true})
+    void an_auth_without_a_reauthentication_breaks_the_protocol(boolean completedBefore) {
+        // Arrange
+        SessionCore sut = establishedWithMethod();
+        if (completedBefore) {
+            Reauthentication earlier = renew(sut, 7);
+            sut.reauthentication(earlier, null, null, 0);
+            sut.received(1, auth(ReasonCode.SUCCESS, null), 0, 0);
+            sut.reauthentication(earlier, null, null, 0);
+        }
+        port.calls.clear();
+        port.sent.clear();
+
+        // Act
+        sut.received(1, challenge(null), 0, 0);
+
+        // Assert
+        assertThat(port.sent)
+                .containsExactly(new Packet.Disconnect(ReasonCode.PROTOCOL_ERROR, EMPTY));
+        assertThat(port.calls).isEmpty();
+    }
+
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("strayRenewals")
+    void an_auth_that_neither_continues_nor_completes_the_reauthentication_breaks_the_protocol(
+            String description,
+            Packet.Auth stray,
+            String violation
+    ) {
+        // Arrange
+        SessionCore sut = establishedWithMethod();
+        Reauthentication renewing = renew(sut, 7);
+        sut.reauthentication(renewing, null, null, 0);
+        port.calls.clear();
+        port.sent.clear();
+
+        // Act
+        sut.received(1, stray, 0, 0);
+
+        // Assert
+        assertThat(port.calls).isEmpty();
+        assertThat(port.sent)
+                .containsExactly(new Packet.Disconnect(ReasonCode.PROTOCOL_ERROR, EMPTY));
+        sut.sent(1, port.ticket, 0);
+        assertThat(requireNonNull(port.results.get(7L)).failure())
+                .isInstanceOf(MqttConnectionLostException.class)
+                .cause()
+                .isInstanceOf(MqttProtocolException.class)
+                .hasMessage(violation);
+    }
+
+    private static Stream<Arguments> strayRenewals() {
+        String otherMethod = "AUTH with another Authentication Method than the CONNECT";
+        String otherReason = "AUTH that neither continues nor completes the re-authentication";
+        return Stream.of(
+                Arguments.of(
+                        "another method",
+                        new Packet.Auth(ReasonCode.SUCCESS, authentication("OTHER", null)),
+                        otherMethod
+                ),
+                Arguments.of(
+                        "no method",
+                        new Packet.Auth(ReasonCode.CONTINUE_AUTHENTICATION, EMPTY),
+                        otherMethod
+                ),
+                Arguments.of(
+                        "the reason code of a beginning",
+                        auth(ReasonCode.RE_AUTHENTICATE, null),
+                        otherReason
+                )
+        );
+    }
+
+    @Test
+    void the_response_deadline_of_a_reauthentication_counts_each_round_from_its_write() {
+        // Arrange: the first AUTH is written 50 seconds after the core handed it over.
+        SessionCore sut = establishedWithMethod();
+        Reauthentication renewing = renew(sut, 7);
+        sut.reauthentication(renewing, null, null, 0);
+        long first = seconds(50);
+        sut.sent(1, port.ticket, first);
+        assertThat(port.timers).containsEntry(RESPONSE, Duration.ofSeconds(60));
+
+        // Act & Assert: 60 seconds have passed since the hand-over, but not since the write.
+        sut.timer(1, RESPONSE, seconds(60));
+        assertThat(sut.state()).isEqualTo(CONNECTED);
+
+        // Act & Assert: the broker's AUTH ends the wait, and the written answer begins the next
+        // one, which lasts just short of 60 seconds.
+        sut.received(1, challenge(null), seconds(100), 0);
+        long second = seconds(105);
+        sut.reauthentication(renewing, null, null, second);
+        sut.sent(1, port.ticket, second);
+        sut.timer(1, RESPONSE, first + seconds(60));
+        sut.timer(1, RESPONSE, second + seconds(60) - 1);
+        assertThat(sut.state()).isEqualTo(CONNECTED);
+        assertThat(port.results).doesNotContainKey(7L);
+
+        // Act & Assert: the broker has not answered within the deadline.
+        port.sent.clear();
+        sut.timer(1, RESPONSE, second + seconds(60));
+        assertThat(requireNonNull(port.results.get(7L)).failure())
+                .isInstanceOf(MqttConnectionLostException.class)
+                .cause()
+                .isInstanceOf(TimeoutException.class)
+                .hasMessage("AUTH deadline expired");
+        assertThat(port.sent).isEmpty();
+        assertThat(port.cancellations).contains(renewing);
+    }
+
+    @Test
+    void an_auth_of_the_broker_may_arrive_before_the_write_of_the_one_that_it_answers() {
+        // Arrange
+        SessionCore sut = establishedWithMethod();
+        Reauthentication renewing = renew(sut, 7);
+        sut.reauthentication(renewing, null, null, 0);
+        long ticket = port.ticket;
+        port.calls.clear();
+
+        // Act: inbound and writer notifications may arrive in this order.
+        sut.received(1, challenge(null), 0, 0);
+        sut.sent(1, ticket, 0);
+
+        // Assert: the answered AUTH waits for nothing.
+        assertThat(port.calls)
+                .containsExactly(new Call(renewing, AuthenticationCall.ANSWER, null));
+        assertThat(port.timers).doesNotContainKey(RESPONSE);
+        assertThat(sut.state()).isEqualTo(CONNECTED);
+    }
+
+    @ParameterizedTest(name = "the {0} AUTH")
+    @CsvSource({"first, false", "answering, true"})
+    void an_auth_without_reserved_send_room_overloads_the_connection(
+            String description,
+            boolean answering
+    ) {
+        // Arrange
+        SessionCore sut = establishedWithMethod();
+        Reauthentication renewing = renew(sut, 7);
+        if (answering) {
+            sut.reauthentication(renewing, null, null, 0);
+            sut.received(1, challenge(null), 0, 0);
+        }
+        port.sent.clear();
+        port.sendResult = SendQueue.OfferResult.FULL;
+
+        // Act
+        sut.reauthentication(renewing, null, null, 0);
+
+        // Assert: the connection ends without DISCONNECT.
+        assertThat(requireNonNull(port.results.get(7L)).failure())
+                .isInstanceOf(MqttConnectionLostException.class)
+                .cause()
+                .isInstanceOf(MqttCapacityException.class)
+                .hasMessage("Reserved send queue capacity");
+        assertThat(port.sent).isEmpty();
+        assertThat(port.ends).hasSize(1);
+    }
+
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("connectionEnds")
+    void the_end_of_its_connection_fails_a_reauthentication_and_interrupts_its_call(
+            String description,
+            Consumer<SessionCore> ending,
+            @Nullable Class<? extends Throwable> cause
+    ) {
+        // Arrange
+        SessionCore sut = establishedWithMethod();
+        Reauthentication renewing = renew(sut, 7);
+
+        // Act
+        ending.accept(sut);
+
+        // Assert
+        Throwable failure = requireNonNull(port.results.get(7L)).failure();
+        assertThat(failure).isInstanceOf(MqttConnectionLostException.class);
+        if (cause == null) {
+            assertThat(failure).hasNoCause();
+        } else {
+            assertThat(failure).cause().isInstanceOf(cause);
+        }
+        assertThat(port.cancellations).contains(renewing);
+
+        // Act & Assert: what the call returns afterwards counts for nothing.
+        port.sent.clear();
+        sut.reauthentication(renewing, null, null, 0);
+        assertThat(port.sent).isEmpty();
+    }
+
+    private static Stream<Arguments> connectionEnds() {
+        Consumer<SessionCore> refused = core -> core.received(
+                1,
+                new Packet.Disconnect(ReasonCode.NOT_AUTHORIZED, EMPTY),
+                0,
+                0
+        );
+        Consumer<SessionCore> lost = core -> core.closed(1, new IOException("closed"));
+        Consumer<SessionCore> closed = core -> core.close(null);
+        return Stream.of(
+                Arguments.of(
+                        "a DISCONNECT of the broker",
+                        refused,
+                        MqttBrokerDisconnectException.class
+                ),
+                Arguments.of("a lost connection", lost, IOException.class),
+                Arguments.of("close()", closed, null)
+        );
+    }
+
+    @ParameterizedTest(name = "a call for {0} that {1}")
+    @MethodSource("droppedResults")
+    void a_result_after_the_client_began_to_write_disconnect_is_dropped(
+            String description,
+            String outcome,
+            Consumer<SessionCoreTest> step,
+            @Nullable Throwable failure
+    ) {
+        // Arrange
+        SessionCore sut = establishedWithMethod();
+        Reauthentication renewing = renew(sut, 7);
+        step.accept(this);
+        port.sent.clear();
+
+        // Act & Assert: the call is interrupted when the DISCONNECT begins.
+        sut.disconnect(8);
+        assertThat(port.cancellations).containsExactly(renewing);
+        sut.reauthentication(renewing, null, failure, 0);
+
+        // Assert: neither an AUTH nor a second DISCONNECT follows, and the call of
+        // reauthenticate() fails with the connection, whose disconnect() completes.
+        assertThat(port.sent)
+                .containsExactly(new Packet.Disconnect(ReasonCode.SUCCESS, EMPTY));
+        assertThat(port.results).doesNotContainKey(7L);
+        sut.sent(1, port.ticket, 0);
+        assertThat(requireNonNull(port.results.get(7L)).failure())
+                .isInstanceOf(MqttConnectionLostException.class)
+                .hasNoCause();
+        assertThat(requireNonNull(port.results.get(8L))).isEqualTo(new Result(null, null));
+    }
+
+    private static Stream<Arguments> droppedResults() {
+        Consumer<SessionCoreTest> begun = test -> { };
+        Consumer<SessionCoreTest> sent =
+                test -> test.core().reauthentication(test.renewing(), null, null, 0);
+        Consumer<SessionCoreTest> challenged = sent.andThen(
+                test -> test.core().received(1, challenge(null), 0, 0)
+        );
+        Consumer<SessionCoreTest> completed = sent.andThen(
+                test -> test.core().received(1, auth(ReasonCode.SUCCESS, null), 0, 0)
+        );
+        var failure = new IllegalStateException("interrupted");
+        return Stream.of(
+                Arguments.of("the first data", "returns", begun, null),
+                Arguments.of("the first data", "fails", begun, failure),
+                Arguments.of("an answer", "returns", challenged, null),
+                Arguments.of("an answer", "fails", challenged, failure),
+                Arguments.of("the acceptance", "returns", completed, null),
+                Arguments.of("the acceptance", "fails", completed, failure)
+        );
+    }
+
+    @Test
+    void a_result_after_the_client_began_to_report_a_violation_is_dropped() {
+        // Arrange: the broker sends a second AUTH before the answer to the first.
+        SessionCore sut = establishedWithMethod();
+        Reauthentication renewing = renew(sut, 7);
+        sut.reauthentication(renewing, null, null, 0);
+        sut.received(1, challenge(null), 0, 0);
+        sut.received(1, challenge(null), 0, 0);
+        port.sent.clear();
+
+        // Act
+        sut.reauthentication(renewing, null, new IllegalStateException("interrupted"), 0);
+
+        // Assert: no DISCONNECT follows the one that reports the violation.
+        assertThat(port.sent).isEmpty();
+        assertThat(port.results).doesNotContainKey(7L);
+    }
+
+    @Test
+    void an_auth_that_arrives_while_the_client_writes_disconnect_is_ignored() {
+        // Arrange
+        SessionCore sut = establishedWithMethod();
+        Reauthentication renewing = renew(sut, 7);
+        sut.reauthentication(renewing, null, null, 0);
+        sut.disconnect(8);
+        port.calls.clear();
+        port.sent.clear();
+
+        // Act
+        sut.received(1, challenge(null), 0, 0);
+
+        // Assert
+        assertThat(port.calls).isEmpty();
+        assertThat(port.sent).isEmpty();
+    }
+
+    @Test
+    void a_result_counts_only_for_the_reauthentication_that_began_its_call() {
+        // Arrange: the first call of an earlier re-authentication failed.
+        SessionCore sut = establishedWithMethod();
+        Reauthentication earlier = renew(sut, 7);
+        sut.reauthentication(earlier, null, new IllegalStateException("failed"), 0);
+        renew(sut, 8);
+
+        // Act
+        sut.reauthentication(earlier, null, null, 0);
+
+        // Assert
+        assertThat(port.sent).isEmpty();
+        assertThat(port.results).doesNotContainKey(8L);
+    }
+
+    @Test
+    void the_oldest_response_wait_counts_the_auth_of_a_reauthentication() {
+        // Arrange
+        SessionCore sut = establishedWithMethod();
+        Reauthentication renewing = renew(sut, 7);
+        sut.reauthentication(renewing, null, null, 0);
+        sut.sent(1, port.ticket, seconds(1));
+
+        // Act
+        SessionCore.Values values = sut.values(seconds(4));
+
+        // Assert
+        assertThat(values.oldestResponseWait()).isEqualTo(Duration.ofSeconds(3));
     }
 
     /// An MQTT 5.0 core like `sut` that authenticates with [#METHOD], with `sessionExpiry` and
@@ -6357,6 +7173,56 @@ class SessionCoreTest {
         core.closed(1, new IOException("closed"));
         port.sent.clear();
         return core;
+    }
+
+    /// A core of [#authenticatingCore(Duration)] whose connection 1 is established: the broker
+    /// accepted it with `limits`, and the application accepted the CONNACK. The port has
+    /// forgotten the calls, the packets and the cancellations of the attempt.
+    private SessionCore establishedWithMethod(Property... limits) {
+        return establishedWithMethod(authenticatingCore(Duration.ZERO), limits);
+    }
+
+    /// Establishes connection 1 of `core`, a core that authenticates with [#METHOD] and has no
+    /// credentials supplier, as [#establishedWithMethod(Property...)] says.
+    private SessionCore establishedWithMethod(SessionCore core, Property... limits) {
+        connectWithMethod(core);
+        var properties = new ArrayList<Property>(List.of(limits));
+        properties.add(new Property.StringValue(PropertyId.AUTHENTICATION_METHOD, METHOD));
+        core.received(
+                1,
+                new Packet.ConnAck(false, ReasonCode.SUCCESS, new Properties(properties)),
+                0,
+                0
+        );
+        core.authentication(authenticating, null, null, 0);
+        port.calls.clear();
+        port.sent.clear();
+        port.cancellations.clear();
+        establishedCore = core;
+        return core;
+    }
+
+    /// The core of [#establishedWithMethod], for the steps of a parameterized test.
+    private SessionCore core() {
+        return requireNonNull(establishedCore);
+    }
+
+    /// Begins a re-authentication of `core` for the reauthenticate() call `operation`, and
+    /// returns it; it waits for its first call.
+    private Reauthentication renew(SessionCore core, long operation) {
+        core.reauthenticate(operation, COMPLETED);
+        return renewing();
+    }
+
+    /// The re-authentication that the core asked its latest call for.
+    private Reauthentication renewing() {
+        return (Reauthentication) port.calls.getLast().requester();
+    }
+
+    /// An AUTH of an authentication of [#METHOD] with `reasonCode`, and with `data` unless that
+    /// is null.
+    private static Packet.Auth auth(ReasonCode reasonCode, byte @Nullable [] data) {
+        return new Packet.Auth(reasonCode, authentication(METHOD, data));
     }
 
     /// Has `attempt` of `core`, which has no credentials supplier, send its CONNECT, without
@@ -6586,10 +7452,10 @@ class SessionCoreTest {
     private record TransportOpening(long generation, Duration timeout) {
     }
 
-    /// A call of the authentication that the core asked for: `call` for `attempt`, with the
+    /// A call of the authentication that the core asked for: `call` for `requester`, with the
     /// authentication `data` of the broker's packet that it answers, or null.
     private record Call(
-            ConnectionAttempt attempt,
+            Requester requester,
             AuthenticationCall call,
             byte @Nullable [] data
     ) {
@@ -6647,7 +7513,7 @@ class SessionCoreTest {
         final List<Long> opened = new ArrayList<>();
         final List<ConnectionAttempt> attempts = new ArrayList<>();
         final List<ConnectionAttempt> evaluations = new ArrayList<>();
-        final List<ConnectionAttempt> cancellations = new ArrayList<>();
+        final List<Requester> cancellations = new ArrayList<>();
         // The calls of the authentication that the core asked for, in order.
         final List<Call> calls = new ArrayList<>();
         // The connections whose reading the core stopped, and those that it admitted, which
@@ -6714,17 +7580,21 @@ class SessionCoreTest {
 
         @Override
         public void authenticate(
-                ConnectionAttempt attempt,
+                Requester requester,
                 AuthenticationCall call,
                 byte @Nullable [] data
         ) {
-            assertThat(timers).containsKey(CONNECT);
-            calls.add(new Call(attempt, call, data));
+            // The connection deadline bounds the calls of an attempt, and none of a
+            // re-authentication.
+            if (requester instanceof ConnectionAttempt) {
+                assertThat(timers).containsKey(CONNECT);
+            }
+            calls.add(new Call(requester, call, data));
         }
 
         @Override
-        public void cancelCalls(ConnectionAttempt attempt) {
-            cancellations.add(attempt);
+        public void cancelCalls(Requester requester) {
+            cancellations.add(requester);
         }
 
         @Override

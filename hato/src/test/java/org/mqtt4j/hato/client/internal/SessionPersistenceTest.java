@@ -1233,7 +1233,7 @@ class SessionPersistenceTest {
 
         @Override
         public void authenticate(
-                ConnectionAttempt attempt,
+                Requester requester,
                 AuthenticationCall call,
                 byte @Nullable [] data
         ) {
@@ -1241,8 +1241,9 @@ class SessionPersistenceTest {
         }
 
         @Override
-        public void cancelCalls(ConnectionAttempt attempt) {
-            cancellations.add(attempt);
+        public void cancelCalls(Requester requester) {
+            // A client without an Authentication Method re-authenticates nothing.
+            cancellations.add((ConnectionAttempt) requester);
         }
 
         @Override
