@@ -11,6 +11,7 @@ import java.util.List;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.BooleanSupplier;
 
 import org.jspecify.annotations.Nullable;
 
@@ -675,8 +676,8 @@ final class Connection {
                 client.answered(arrival.packet());
                 return true;
             }
-            long receivedAt = received();
             if (!connected) {
+                received();
                 var request = (Packet.Connect) arrival.packet();
                 // The client's Maximum Packet Size holds from the moment that the CONNECT counts as
                 // received, for a shutdown that refuses the client before the CONNECT is checked.
@@ -704,6 +705,7 @@ final class Connection {
                 });
                 return true;
             }
+            long receivedAt = received(arrival.packet());
             pending = arrival.packet();
             if (pending instanceof Packet.Publish publish) {
                 traffic.received(publish.qos());
@@ -811,10 +813,13 @@ final class Connection {
         return switch (packet) {
             case Packet.Publish publish -> publish.qos() != Qos.AT_MOST_ONCE;
             case Packet.AliasPublish publish -> publish.qos() != Qos.AT_MOST_ONCE;
+            // An AUTH on an accepted connection belongs to a re-authentication, each of whose
+            // steps answers it with an AUTH.
             case Packet.Subscribe _,
                  Packet.Unsubscribe _,
                  Packet.PubRel _,
-                 Packet.PingReq _ -> true;
+                 Packet.PingReq _,
+                 Packet.Auth _ -> true;
             case Packet.Connect _,
                  Packet.ConnAck _,
                  Packet.PubAck _,
@@ -823,8 +828,7 @@ final class Connection {
                  Packet.SubAck _,
                  Packet.UnsubAck _,
                  Packet.PingResp _,
-                 Packet.Disconnect _,
-                 Packet.Auth _ -> false;
+                 Packet.Disconnect _ -> false;
         };
     }
 
@@ -847,15 +851,31 @@ final class Connection {
     // that a test released, and ends the connection when the quota is full. Called on the
     // session's actor, which holds no monitor, so that closing can take the session's inbox.
     void respond(Packet packet) {
+        respond(packet, () -> true);
+    }
+
+    // Queues `packet` as above if `due` says so, and drops it otherwise. `due` runs under the
+    // connection's monitor right before the packet is queued, unless the connection drops the
+    // response for its last packet or its failed write, so that what it finds and what it
+    // changes hold from the hand-over on: no packet of the client's arrives in between. The
+    // packet may still find no room, or be more than the client takes, which ends the
+    // connection.
+    void respond(Packet packet, BooleanSupplier due) {
         boolean accepted;
         synchronized (this) {
             // A connection that ends with a last packet drops later responses, and so does one
             // whose write has failed.
-            if (lastPacket != null || outputFailed) {
+            if (lastPacket != null || outputFailed || !due.getAsBoolean()) {
                 return;
             }
             if (!released.isEmpty()) {
-                released.addLast(packet);
+                // The client's Maximum Packet Size counts as the packet joins the responses
+                // that wait, as it does for one that goes straight to the send queue (see
+                // enqueue), and not once the packet is the first of them. The end drops those
+                // that still wait, as any end of the connection does.
+                if (!refusedForSize(packet, wire.queued(packet, version))) {
+                    released.addLast(packet);
+                }
                 return;
             }
             accepted = enqueue(packet);
@@ -873,8 +893,8 @@ final class Connection {
     }
 
     // Sends released responses while the reserved quota has room; the writer calls this
-    // again each time it frees room. A connection that is ending drops them. Called under
-    // the connection monitor.
+    // again each time it frees room. A connection that is ending drops them. Called under the
+    // connection monitor.
     private void sendReleased() {
         Packet next;
         while ((next = released.peekFirst()) != null) {
@@ -911,14 +931,7 @@ final class Connection {
             return false;
         }
         Outbound queued = wire.queued(packet, version);
-        if (queued.size() > client.sendLimit) {
-            closeAfter(
-                    new Packet.Disconnect(ReasonCode.PACKET_TOO_LARGE, Properties.EMPTY),
-                    "a " + packet.getClass().getSimpleName() + " of " + queued.size()
-                            + " bytes that the client's Maximum Packet Size of "
-                            + client.sendLimit + " bytes does not take",
-                    DisconnectReason.PROTOCOL_ERROR
-            );
+        if (refusedForSize(packet, queued)) {
             return true;
         }
         boolean enqueueFailed = outgoing.offer(
@@ -931,6 +944,23 @@ final class Connection {
             return false;
         }
         wake();
+        return true;
+    }
+
+    // Ends the connection if the client's Maximum Packet Size does not take `packet`, which
+    // `queued` holds as the wire sends it, and returns whether it did. Called under the
+    // connection monitor.
+    private boolean refusedForSize(Packet packet, Outbound queued) {
+        if (queued.size() <= client.sendLimit) {
+            return false;
+        }
+        closeAfter(
+                new Packet.Disconnect(ReasonCode.PACKET_TOO_LARGE, Properties.EMPTY),
+                "a " + packet.getClass().getSimpleName() + " of " + queued.size()
+                        + " bytes that the client's Maximum Packet Size of "
+                        + client.sendLimit + " bytes does not take",
+                DisconnectReason.PROTOCOL_ERROR
+        );
         return true;
     }
 
@@ -1112,7 +1142,7 @@ final class Connection {
         if (ended || lastPacket != null) {
             return;
         }
-        client.letGoOfWaitingConnect();
+        client.letGoOfWaiting();
         // The connect timeout bounds the wait for a writer that a slow peer holds up.
         cancelTimer();
         try {
@@ -1132,6 +1162,15 @@ final class Connection {
     private synchronized long received() {
         lastReceived = scheduler.nanoTime();
         return lastReceived;
+    }
+
+    // Notes that `packet` has arrived on the accepted connection, and returns when. The client's
+    // re-authentication learns of the packet and of that time within the same hold of the
+    // monitor, so that no timer finds the packet arrived and its deadline still running.
+    private synchronized long received(Packet packet) {
+        long at = received();
+        client.arrived(packet, at);
+        return at;
     }
 
     // Has the connection wait for the application to decide on the client `clientId`, with the
@@ -1285,7 +1324,8 @@ final class Connection {
         }
     }
 
-    private void cancel(Timer.Cancellable task) {
+    // Cancels `task`, a timer of the connection, such as that of a re-authentication.
+    void cancel(Timer.Cancellable task) {
         try {
             task.cancel();
         } catch (Throwable failure) {
@@ -1349,7 +1389,7 @@ final class Connection {
             return;
         }
         ended = true;
-        client.letGoOfWaitingConnect();
+        client.letGoOfWaiting();
         // A connection that ends with a last packet already holds its reason.
         if (endReason.isEmpty()) {
             endReason = reason;

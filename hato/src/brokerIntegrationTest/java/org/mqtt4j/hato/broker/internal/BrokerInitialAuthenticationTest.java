@@ -11,7 +11,6 @@ import java.util.Arrays;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Objects;
-import java.util.Optional;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -70,7 +69,7 @@ class BrokerInitialAuthenticationTest {
     private static final Duration WAIT = Duration.ofSeconds(5);
 
     // The Authentication Method of the tests, which stands for no real mechanism.
-    private static final String METHOD = "ROUNDS";
+    static final String METHOD = "ROUNDS";
 
     @Test
     void one_step_can_accept_a_client_which_learns_its_method_from_connack() throws Exception {
@@ -140,7 +139,7 @@ class BrokerInitialAuthenticationTest {
         // accepts with data of no bytes.
         var heard = new CopyOnWriteArrayList<String>();
         EnhancedAuthenticator sut = scripted((_, number, data) -> {
-            heard.add(data.map(bytes -> "data of " + bytes.length + " bytes").orElse("no data"));
+            heard.add((data == null) ? "no data" : "data of " + data.length + " bytes");
             return (number == 1)
                     ? InitialStep.challenge()
                     : InitialStep.accept(Authenticator.Scope.all()).withData(new byte[0]);
@@ -167,7 +166,7 @@ class BrokerInitialAuthenticationTest {
         var readAgain = new AtomicReference<String>();
         EnhancedAuthenticator sut = _ -> input -> {
             Arrays.fill(input.data().orElseThrow(), (byte) 0);
-            readAgain.set(text(input.data()));
+            readAgain.set(text(input.data().orElse(null)));
             return InitialStep.accept(Authenticator.Scope.all());
         };
         try (BrokerServer broker = brokerWith(sut).start(loopback());
@@ -1100,9 +1099,10 @@ class BrokerInitialAuthenticationTest {
             assertThat(running.await(5, SECONDS)).isTrue();
             // Act
             broker.close();
-            // Assert
+            // Assert: the end does not come while the step runs, however long the rest of the
+            // broker has had to end.
             assertThat(interrupted.await(5, SECONDS)).isTrue();
-            assertThat(broker.terminated()).isNotDone();
+            assertThat(broker.terminated()).failsWithin(Duration.ofMillis(300));
             release.countDown();
             assertThat(broker.terminated()).succeedsWithin(WAIT);
         } finally {
@@ -1348,7 +1348,7 @@ class BrokerInitialAuthenticationTest {
     // and the authentication data that the client sent for it.
     private interface Script {
 
-        InitialStep step(String clientId, int number, Optional<byte[]> data) throws Exception;
+        InitialStep step(String clientId, int number, byte @Nullable [] data) throws Exception;
     }
 
     // An enhanced authenticator whose exchanges take each of their steps from `script`.
@@ -1358,25 +1358,25 @@ class BrokerInitialAuthenticationTest {
             var numbers = new ArrayList<Integer>();
             return input -> {
                 numbers.add(numbers.size() + 1);
-                return script.step(request.clientId(), numbers.size(), input.data());
+                return script.step(request.clientId(), numbers.size(), input.data().orElse(null));
             };
         };
     }
 
     // What an authenticator that breaks its contract returns.
     @SuppressWarnings("NullAway")
-    private static <T> T nothing() {
+    static <T> T nothing() {
         return null;
     }
 
     // A broker whose clients authenticate with `sut` when they name the method of the tests.
-    private static BrokerServer.Builder brokerWith(EnhancedAuthenticator sut) {
+    static BrokerServer.Builder brokerWith(EnhancedAuthenticator sut) {
         return BrokerServer.builder().enhancedAuthenticator(METHOD, sut);
     }
 
     // A client `clientId` that the broker on `port` has accepted, after as many AUTHs with the
     // method of the tests as its authenticator asked for.
-    private static RawSession authenticated(int port, String clientId) throws Exception {
+    static RawSession authenticated(int port, String clientId) throws Exception {
         RawSession session = RawSession.open(port, MqttVersion.V5);
         try {
             session.send(connect(clientId, null));
@@ -1397,7 +1397,7 @@ class BrokerInitialAuthenticationTest {
 
     // An MQTT 5.0 CONNECT of `clientId` for a clean session without a keep-alive, which names the
     // method of the tests, with `data` for its authentication data unless null, and `more`.
-    private static Packet.Connect connect(
+    static Packet.Connect connect(
             String clientId,
             byte @Nullable [] data,
             Property... more
@@ -1407,7 +1407,7 @@ class BrokerInitialAuthenticationTest {
 
     // An MQTT 5.0 CONNECT of `clientId` that names the method of the tests, with `data` for its
     // authentication data unless null, and `more`.
-    private static Packet.Connect connect(
+    static Packet.Connect connect(
             String clientId,
             boolean cleanStart,
             int keepAlive,
@@ -1430,12 +1430,12 @@ class BrokerInitialAuthenticationTest {
     }
 
     // `packet` as a client in the broker's JVM passes it, with the size that it has on the wire.
-    private static InprocLink.Item item(Packet packet) {
+    static InprocLink.Item item(Packet packet) {
         return new InprocLink.Item(packet, PacketCodec.of(MqttVersion.V5).size(packet));
     }
 
     // The next packet that the broker passes over `link`.
-    private static Packet received(InprocLink link) {
+    static Packet received(InprocLink link) {
         return await().atMost(WAIT).until(link::receive, Objects::nonNull).packet();
     }
 
@@ -1459,12 +1459,12 @@ class BrokerInitialAuthenticationTest {
     }
 
     // An AUTH with `reasonCode` that names the method of the tests, with `data` unless null.
-    private static Packet.Auth auth(ReasonCode reasonCode, byte @Nullable [] data) {
+    static Packet.Auth auth(ReasonCode reasonCode, byte @Nullable [] data) {
         return new Packet.Auth(reasonCode, authentication(METHOD, data));
     }
 
     // The properties that name `method`, with `data` for the authentication data unless null.
-    private static Properties authentication(String method, byte @Nullable [] data) {
+    static Properties authentication(String method, byte @Nullable [] data) {
         var properties = new ArrayList<Property>();
         properties.add(new Property.StringValue(PropertyId.AUTHENTICATION_METHOD, method));
         if (data != null) {
@@ -1473,19 +1473,19 @@ class BrokerInitialAuthenticationTest {
         return new Properties(properties);
     }
 
-    private static Property maximumPacketSize(int bytes) {
+    static Property maximumPacketSize(int bytes) {
         return new Property.FourByteValue(PropertyId.MAXIMUM_PACKET_SIZE, bytes);
     }
 
-    private static byte[] bytes(String text) {
+    static byte[] bytes(String text) {
         return text.getBytes(UTF_8);
     }
 
-    private static String text(Optional<byte[]> data) {
-        return data.map(bytes -> new String(bytes, UTF_8)).orElse("no data");
+    static String text(byte @Nullable [] data) {
+        return (data == null) ? "no data" : new String(data, UTF_8);
     }
 
-    private static InetSocketAddress loopback() {
+    static InetSocketAddress loopback() {
         return new InetSocketAddress(InetAddress.getLoopbackAddress(), 0);
     }
 }

@@ -327,7 +327,8 @@ final class Session implements Subscriber {
 
     // The received packet whose event runs now, while it runs. A SUBSCRIBE that goes on in later
     // turns takes it along, and the answer's room goes back once the last part has answered (see
-    // Subscribing).
+    // Subscribing). An AUTH that goes to a step of a re-authentication leaves the room to the
+    // step's result (see answerLater).
     private @Nullable Received handling;
 
     // The acceptances of the CONNECTs that wait to take the session over, in the order that they
@@ -605,6 +606,14 @@ final class Session implements Subscriber {
                 from.responseSettled();
             }
         }
+    }
+
+    // Leaves the room that the reader reserved for the answer to the packet that the actor
+    // handles now with whoever answers it later, as the step of a re-authentication does for
+    // an AUTH: the room goes back with that answer (see Connection.responseSettled), not with
+    // the end of the packet's event. Runs on the actor, while it handles the packet.
+    void answerLater() {
+        handling = null;
     }
 
     // Keeps the Will of the connection that just ended until `delay` seconds have passed since

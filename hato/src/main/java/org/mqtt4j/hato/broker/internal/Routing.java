@@ -162,6 +162,11 @@ final class Routing {
     // the other.
     final @Nullable AuthenticationSteps initialAuthentications;
 
+    // Runs the steps with which the clients of such a broker authenticate again on their
+    // connections: as many at once again, on threads of their own, so that the clients that are
+    // connected and those that connect do not wait for each other.
+    final @Nullable AuthenticationSteps reauthentications;
+
     // Where the selectors, the actor pool, and the listener's threads report their ends.
     final Termination termination;
 
@@ -248,6 +253,13 @@ final class Routing {
                         "hato-broker-" + port + "-enhanced-auth-",
                         termination
                 );
+        reauthentications = settings.enhancedAuthenticators().isEmpty()
+                ? null
+                : new AuthenticationSteps(
+                        settings.maxAuthentications(),
+                        "hato-broker-" + port + "-reauth-",
+                        termination
+                );
         capabilities = settings.capabilities().withPacketSizeWithin(settings.maxPacketSize());
         reactors = new Reactor[settings.selectors()];
         inproc = new InprocLoop(this, stopBroker);
@@ -299,6 +311,9 @@ final class Routing {
             }
             if (initialAuthentications != null) {
                 initialAuthentications.shutdown();
+            }
+            if (reauthentications != null) {
+                reauthentications.shutdown();
             }
             throw failure;
         }

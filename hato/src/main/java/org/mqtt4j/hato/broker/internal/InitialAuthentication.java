@@ -247,7 +247,7 @@ final class InitialAuthentication {
             case InitialStep.Challenge challenge -> {
                 var packet = new Packet.Auth(
                         ReasonCode.CONTINUE_AUTHENTICATION,
-                        new Properties(properties(challenge.data()))
+                        new Properties(properties(method, challenge.data().orElse(null)))
                 );
                 if (!connection.challenge(packet)) {
                     done.accept(false);
@@ -260,7 +260,13 @@ final class InitialAuthentication {
                 }
                 client.accept(
                         accepted.scope(),
-                        properties(accepted.data()),
+                        properties(method, accepted.data().orElse(null)),
+                        new Reauthentications(
+                                connection,
+                                routing,
+                                method,
+                                accepted.reauthentication().orElse(null)
+                        ),
                         request,
                         asked.clientId(),
                         offered,
@@ -292,20 +298,20 @@ final class InitialAuthentication {
         done.accept(false);
     }
 
-    // What the broker's AUTH or CONNACK tells the client of the authentication: the method, and
-    // `data` if the step has some.
-    private List<Property> properties(Optional<byte[]> data) {
+    // What an AUTH or a CONNACK of the broker's tells the client of an authentication with
+    // `method`: the method, and `data` if the step has some.
+    static List<Property> properties(String method, byte @Nullable [] data) {
         var entries = new ArrayList<Property>(2);
         entries.add(new Property.StringValue(PropertyId.AUTHENTICATION_METHOD, method));
-        data.ifPresent(bytes -> entries.add(
-                new Property.BinaryValue(PropertyId.AUTHENTICATION_DATA, bytes)
-        ));
+        if (data != null) {
+            entries.add(new Property.BinaryValue(PropertyId.AUTHENTICATION_DATA, data));
+        }
         return entries;
     }
 
     // What the application learns of a packet of the client's with `properties`: a copy of its
     // authentication data each time, if it has some.
-    private static EnhancedAuthenticator.Input input(Properties properties) {
+    static EnhancedAuthenticator.Input input(Properties properties) {
         return switch (properties.find(PropertyId.AUTHENTICATION_DATA).orElse(null)) {
             case Property.BinaryValue(var _, var data) -> () -> Optional.of(data.clone());
             case null, default -> Optional::empty;

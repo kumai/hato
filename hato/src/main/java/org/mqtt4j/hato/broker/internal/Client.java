@@ -154,6 +154,13 @@ final class Client {
     // go of it, and so of the application's exchange.
     private volatile @Nullable InitialAuthentication authenticating;
 
+    // The re-authentications of the client, from the step of its first authentication that
+    // accepted it; null for a client whose CONNECT named no Authentication Method, which cannot
+    // authenticate again. The thread that has the accepting step sets it before the acceptance
+    // goes to the actor of the session. That actor hands the client's AUTHs to it, the selector
+    // tells it when one arrives, and any thread that ends the connection has it let go.
+    private volatile @Nullable Reauthentications reauthentications;
+
     Client(Connection connection, Routing routing) {
         this.connection = connection;
         this.routing = routing;
@@ -363,8 +370,10 @@ final class Client {
     // Takes the task that is to decide on the client's CONNECT out of the queue of the
     // authentication pool, if it waits there, as the connection stops waiting for the decision.
     // A task that a thread has taken up already finds the decision too late. The same goes for
-    // the step of the client's first authentication that waits for a thread. Any thread.
-    void letGoOfWaitingConnect() {
+    // the step of the client's first authentication that waits for a thread, and, as an accepted
+    // connection begins to end, for the step of its re-authentication. Any thread, under the
+    // connection's monitor.
+    void letGoOfWaiting() {
         Waiting task = waiting.getAndSet(null);
         ThreadPoolExecutor pool = routing.authentications;
         if (task != null && pool != null) {
@@ -374,6 +383,10 @@ final class Client {
         if (first != null) {
             first.letGo();
         }
+        Reauthentications again = reauthentications;
+        if (again != null) {
+            again.letGo();
+        }
     }
 
     // Takes `packet`, which the client sent in answer to an AUTH of its first authentication.
@@ -381,6 +394,16 @@ final class Client {
     // has gone on.
     void answered(Packet packet) {
         requireNonNull(authenticating, "a first authentication").answered(packet);
+    }
+
+    // Notes that `packet` has arrived on the accepted connection at `at` by the broker's clock,
+    // on the selector and under the connection's monitor: what a packet is to the client's
+    // re-authentication is decided as it arrives (see Reauthentications.arrived).
+    void arrived(Packet packet, long at) {
+        Reauthentications again = reauthentications;
+        if (again != null) {
+            again.arrived(packet, at);
+        }
     }
 
     // Runs the authenticator on a thread of the authentication pool and acts on its decision.
@@ -443,7 +466,7 @@ final class Client {
         }
         switch (decision) {
             case Authenticator.Decision.Accepted accepted ->
-                    accept(accepted.scope(), List.of(), request, id, offered, expiry, done);
+                    accept(accepted.scope(), List.of(), null, request, id, offered, expiry, done);
             case Authenticator.Decision.Refused refused -> {
                 connection.refuse(
                         switch (refused) {
@@ -470,10 +493,12 @@ final class Client {
     // `authentication` the CONNACK then carries: the method, and the authentication data of the
     // step if it has some. A CONNACK that has grown with it beyond the client's Maximum Packet
     // Size refuses the client, and so does a Will outside the scope; the session of the
-    // identifier is untouched then.
+    // identifier is untouched then. `again` is what authenticates the client again on the
+    // connection, null for one that an authenticator decided on.
     void accept(
             Authenticator.Scope granted,
             List<Property> authentication,
+            @Nullable Reauthentications again,
             Packet.Connect request,
             String id,
             Capabilities offered,
@@ -498,6 +523,7 @@ final class Client {
         // Set before the acceptance goes to the actor of the session; the hand-off publishes
         // it to that actor, which alone handles the client's packets.
         scope = granted;
+        reauthentications = again;
         admit(request, id, offered, expiry, authentication, done);
     }
 
@@ -1224,17 +1250,31 @@ final class Client {
                         DisconnectReason.CLIENT_DISCONNECT
                 );
             }
-            // Name only the type; the INFO end log must not carry fields such as AUTH data.
+            case Packet.Auth auth -> {
+                // Only a client that authenticated with an Authentication Method can do so
+                // again (MQTT 5.0 section 4.12.1). From any other, an AUTH is as unexpected as
+                // the packets below.
+                Reauthentications again = reauthentications;
+                if (again == null) {
+                    throw unexpected(auth);
+                }
+                again.received(owner, auth);
+            }
             case Packet.Connect _,
                  Packet.ConnAck _,
                  Packet.SubAck _,
                  Packet.UnsubAck _,
-                 Packet.PingResp _,
-                 Packet.Auth _ -> throw new PacketDecodeException(
-                         ReasonCode.PROTOCOL_ERROR,
-                         "Unexpected " + packet.getClass().getSimpleName() + " packet"
-                 );
+                 Packet.PingResp _ -> throw unexpected(packet);
         }
+    }
+
+    // The failure for `packet`, which no client sends on an accepted connection. It names only
+    // the type; the INFO end log must not carry fields such as AUTH data.
+    private static PacketDecodeException unexpected(Packet packet) {
+        return new PacketDecodeException(
+                ReasonCode.PROTOCOL_ERROR,
+                "Unexpected " + packet.getClass().getSimpleName() + " packet"
+        );
     }
 
     // `publish` without its Topic Alias, after the alias, if any, takes its topic. The aliases

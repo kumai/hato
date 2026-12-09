@@ -160,6 +160,14 @@ public interface BrokerListener {
         PROTOCOL_ERROR,
 
         /// The broker failed to handle the connection, and ended it alone.
-        BROKER_ERROR
+        BROKER_ERROR,
+
+        /// The client asked to authenticate again, and the application's
+        /// [EnhancedAuthenticator] refused it, or had given the connection no way to.
+        REAUTHENTICATION_REFUSED,
+
+        /// The time until which the client's authentication was valid came, as an
+        /// [EnhancedAuthenticator] can set it.
+        AUTHENTICATION_EXPIRED
     }
 }

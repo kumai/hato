@@ -536,7 +536,7 @@ class BrokerDeadlineTest {
 
         final ManualTimerScheduler clock = new ManualTimerScheduler();
         final List<Runnable> actions = new CopyOnWriteArrayList<>();
-        private final AtomicBoolean failNextClockRead = new AtomicBoolean();
+        final AtomicBoolean failNextClockRead = new AtomicBoolean();
         final AtomicBoolean failNextSchedule = new AtomicBoolean();
         private volatile boolean cancellationFails;
 

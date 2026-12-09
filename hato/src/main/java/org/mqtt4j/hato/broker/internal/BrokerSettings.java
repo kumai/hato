@@ -43,7 +43,10 @@ import org.mqtt4j.hato.internal.protocol.Packet;
 // of them to end. `enhancedAuthenticators` holds the application's enhanced authenticators by
 // the Authentication Methods that they are registered for: the one of its method authenticates
 // the client of a CONNECT, in steps of which at most `maxAuthentications` run at once too, apart
-// from the decisions, and for which the CONNECT has `authenticationTimeout` in all. A broker that
+// from the decisions, and for which the CONNECT has `authenticationTimeout` in all. It
+// authenticates that client again on its accepted connection, in steps of which at most
+// `maxAuthentications` run at once as well, apart from both; there the client has
+// `authenticationTimeout` for each answer to an AUTH of the broker. A broker that
 // has any of them and no authenticator accepts a CONNECT without a method only if
 // `anonymousAllowed`. At most `maxTlsTasks` threads run the delegated tasks of the TLS
 // handshakes, if the broker has a TLS listener (see TlsListener).
