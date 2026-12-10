@@ -17,8 +17,11 @@ import org.mqtt4j.hato.internal.protocol.SharedTopicFilter;
 import static java.util.Objects.requireNonNull;
 
 /// Decides whether the broker accepts a client that connects, and what the client may do then.
+/// It decides on the clients that connect without an Authentication Method, as every MQTT 3.1.1
+/// client does; a client that names a method meets the [EnhancedAuthenticator] of that method
+/// instead, and never this authenticator.
 ///
-/// The broker asks once for each CONNECT that follows the protocol, before it touches the
+/// The broker asks once for each such CONNECT that follows the protocol, before it touches the
 /// session of the client's identifier: an earlier connection of the same identifier, its
 /// session, and its Will stay as they are until a decision accepts the new one. The broker asks
 /// apart from its I/O and from the handling of other clients, so a decision may take its time,

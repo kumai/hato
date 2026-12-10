@@ -376,8 +376,13 @@ public final class MqttBrokerBuilder {
     /// milliseconds. A client whose decision takes longer is refused with Server unavailable,
     /// return code 3 in MQTT 3.1.1, and the decision is ignored when it comes.
     ///
+    /// For a client of an [EnhancedAuthenticator], it limits the whole authentication of the
+    /// CONNECT in the same way, the time that the client takes to answer included. While a
+    /// connected client authenticates again, it limits only how long the client takes to answer
+    /// each challenge; see [EnhancedAuthenticator].
+    ///
     /// @param value
-    ///   the longest wait for a decision
+    ///   the longest wait for a decision, or for a client that authenticates
     /// @return
     ///   this builder
     public MqttBrokerBuilder authenticationTimeout(Duration value) {

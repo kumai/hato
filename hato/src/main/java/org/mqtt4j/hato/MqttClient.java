@@ -44,14 +44,15 @@ import org.mqtt4j.hato.internal.concurrent.ClassPreload;
 /// A returned future may already be complete; subsequently attached continuations follow the
 /// usual [CompletableFuture] execution rules and may run on the attaching application thread.
 ///
-/// Once a packet requiring SUBACK, UNSUBACK, PUBACK, PUBREC, or PUBCOMP has been written,
-/// its response must arrive within the
+/// Once a packet requiring SUBACK, UNSUBACK, PUBACK, PUBREC, or PUBCOMP has been written, or
+/// an AUTH of a [re-authentication][#reauthenticate()], its response must arrive within the
 /// [response timeout][MqttClientBuilder#responseTimeout(java.time.Duration)], 60 seconds by
-/// default. Each QoS 2 stage is timed separately; other responses and PINGRESP do not extend
-/// the deadline. Expiry ends the connection with [java.util.concurrent.TimeoutException] as
-/// its cause, even when keep-alive is disabled, and the client reconnects as after other
-/// connection failures. The next connection repeats an unanswered publication stage when it
-/// resumes a persistent session, and an unanswered SUBSCRIBE in either kind of session.
+/// default. Each QoS 2 stage is timed separately, as is each AUTH; other responses and PINGRESP
+/// do not extend the deadline. Expiry ends the connection with
+/// [java.util.concurrent.TimeoutException] as its cause, even when keep-alive is disabled, and
+/// the client reconnects as after other connection failures. The next connection repeats an
+/// unanswered publication stage when it resumes a persistent session, and an unanswered
+/// SUBSCRIBE in either kind of session.
 public interface MqttClient extends MqttPublisher, MqttSubscriber, AutoCloseable {
 
     /// Starts configuration without opening a connection.
@@ -66,7 +67,9 @@ public interface MqttClient extends MqttPublisher, MqttSubscriber, AutoCloseable
 
     /// Requests a connection and completes with the successful CONNACK that establishes it.
     /// The client keeps the request until [#disconnect()] or [#close()], and reconnects after
-    /// the connection ends as its [ReconnectPolicy] allows.
+    /// the connection ends as its [ReconnectPolicy] allows. A client with an
+    /// [EnhancedAuthentication] authenticates each attempt with it, and the connection is
+    /// established once the authentication has accepted that CONNACK.
     ///
     /// Without a connection or a standing request, this starts an attempt. A call during an
     /// attempt, or while the client waits to reconnect, joins the standing request: its future
@@ -100,6 +103,16 @@ public interface MqttClient extends MqttPublisher, MqttSubscriber, AutoCloseable
     /// A pull subscription also reports it through [PullSubscription#receive()].
     /// Registrations still awaiting their first SUBACK are sent after CONNACK as well.
     /// [Subscription#established()] can observe each subscription independently of this future.
+    ///
+    /// A successful CONNACK whose [ConnAck#sessionPresent()] is false tells that the broker has
+    /// begun a new session, also when its connection ends before it is established, as when an
+    /// [EnhancedAuthentication] does not accept that CONNACK. After such a connection, the
+    /// client keeps its local session, with the publications that are pending in it, but
+    /// nothing of what it was receiving: the next established connection sends the
+    /// subscriptions again, as for a new session, and takes every publication of the broker
+    /// for a new message, even when its CONNACK reports a session. A delivery that the
+    /// application holds from before that CONNACK is acknowledged no more; see
+    /// [MqttDelivery#ack()].
     ///
     /// Local session state is held in this client object's memory, so a new client object, for
     /// example after the application restarts, has none for a session that the broker kept,
@@ -164,16 +177,18 @@ public interface MqttClient extends MqttPublisher, MqttSubscriber, AutoCloseable
     ///
     /// With no connection or attempt, including while the client waits to reconnect, completes at
     /// once, or once the session is saved to a session file. During an attempt, waits for CONNACK
-    /// and, on success, sends DISCONNECT before closing. If the attempt ends without a connection,
-    /// for example because the broker refuses it, this completes normally. An attempt that is
-    /// replacing a broker session without local state, as [#connect()] describes, stops in the same
-    /// way at its current connection and opens no further one. The old session then remains on the
-    /// broker unless the broker accepts the connection that discards it, which this call does not
-    /// prevent once that connection has started; an attempt that stops at the connection that
-    /// starts the new session keeps that session, as any other attempt would. Concurrent calls
-    /// observe the same disconnection. If a connection that the broker accepted, including one that
-    /// such an attempt is closing, fails before its DISCONNECT is written, this fails with
-    /// [MqttConnectionLostException]. Its write deadline is the configured
+    /// and, on success, sends DISCONNECT before closing. The attempt's [EnhancedAuthentication],
+    /// if any, goes on until then, so the client may still call it after this call. If the
+    /// attempt ends without a connection, for example because the broker refuses it, this
+    /// completes normally. An attempt that is replacing a broker session without local state, as
+    /// [#connect()] describes, stops in the same way at its current connection and opens no
+    /// further one. The old session then remains on the broker unless the broker accepts the
+    /// connection that discards it, which this call does not prevent once that connection has
+    /// started; an attempt that stops at the connection that starts the new session keeps that
+    /// session, as any other attempt would. Concurrent calls observe the same disconnection. If
+    /// a connection that the broker accepted, including one that such an attempt is closing,
+    /// fails before its DISCONNECT is written, this fails with [MqttConnectionLostException].
+    /// Its write deadline is the configured
     /// [connection timeout][MqttClientBuilder#connectionTimeout(java.time.Duration)].
     ///
     /// This does not wait for PUBACK or PUBCOMP, although either can complete its publication

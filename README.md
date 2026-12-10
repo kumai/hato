@@ -241,17 +241,84 @@ Choose the transport with the URI scheme:
 For username/password authentication, add
 `credentials(() -> MqttCredentials.of(username, passwordBytes))`, or
 `MqttCredentials.of(username)` for a username alone. The client calls the supplier before
-every connection attempt, so it can fetch a fresh token each time. Hato authenticates with
-these credentials and TLS client certificates; it does not support MQTT 5.0 enhanced
-authentication, such as SCRAM.
+every connection attempt, so it can fetch a fresh token each time.
+
+For a broker that authenticates in several steps, as with a SASL mechanism, add
+`enhancedAuthentication(method, authentication)` with the Authentication Method that the
+broker expects (MQTT 5.0 enhanced authentication). Hato brings no mechanism of its own: your
+`EnhancedAuthentication` wraps the one that you use, such as a `SaslClient` of your SASL
+library.
+
+```java
+EnhancedAuthentication authentication = () -> {
+    // One exchange for each connection attempt, and for each re-authentication.
+    SaslClient sasl = newSaslClient();
+    return new EnhancedAuthentication.Exchange() {
+
+        @Override
+        public Optional<byte[]> first() throws SaslException {
+            // What the CONNECT carries, if the client speaks first in the mechanism.
+            return sasl.hasInitialResponse()
+                    ? Optional.ofNullable(sasl.evaluateChallenge(new byte[0]))
+                    : Optional.empty();
+        }
+
+        @Override
+        public Optional<byte[]> answer(EnhancedAuthentication.Input input)
+                throws SaslException {
+            // The answer to each AUTH packet with which the broker goes on.
+            return Optional.ofNullable(
+                    sasl.evaluateChallenge(input.data().orElse(new byte[0]))
+            );
+        }
+
+        @Override
+        public void accepted(EnhancedAuthentication.Input input) throws SaslException {
+            // The broker has accepted. An exception here gives the connection up, as
+            // when the broker fails to prove itself to the client.
+            if (input.data().isPresent()) {
+                sasl.evaluateChallenge(input.data().get());
+            }
+            if (!sasl.isComplete()) {
+                throw new SaslException("The broker accepted before the mechanism ended");
+            }
+        }
+    };
+};
+MqttClient client = MqttClient.builder()
+        .server(URI.create("mqtts://broker.example.com"))
+        .enhancedAuthentication(method, authentication)
+        .build();
+```
+
+- The client makes the calls one at a time, apart from its I/O, so they may block, as for a
+  request to your identity service. The connection timeout bounds the whole authentication of
+  an attempt, however many steps it takes, and ends only when `accepted` has returned: an
+  attempt whose `accepted` returns later fails, though the broker has accepted it.
+- The connection is established when `accepted` returns, and `connect()` completes then. The
+  client sends nothing until it does, so return quickly.
+- A call that throws fails only its attempt, and the client reconnects as its
+  [reconnect policy](#choosing-when-to-reconnect) says, beginning a new exchange. A broker
+  that does not know the method refuses the connection, and the client does not try again.
+- `client.reauthenticate()` authenticates the established connection again, as before a token
+  runs out. It begins a new exchange, and its future completes when `accepted` returns, while
+  publications and subscriptions go on. The client never does it by itself, and the broker
+  must support it. A call while an earlier one is pending fails, and the earlier one goes on.
+  If a re-authentication fails after the client has begun to send, the connection ends, the
+  broker may publish the Will, and the client reconnects only as its
+  [reconnect policy](#choosing-when-to-reconnect) says.
+- A client can have `credentials(...)` as well; its CONNECT then carries both.
+
+[AuthenticateWithSasl](examples/src/main/java/org/mqtt4j/hato/examples/AuthenticateWithSasl.java)
+is a complete program, with the broker's end as well.
 
 #### Connecting to an MQTT 3.1.1 broker
 
 The client speaks MQTT 5.0. For a broker without it, choose `version(MqttVersion.V3_1_1)`.
 The features marked MQTT 5.0 in this guide are then unavailable: the client refuses messages
 with properties and subscriptions with options, and `build()` rejects a Will with properties
-or a delay. A positive `sessionExpiry` still keeps the session, but the broker decides for how
-long.
+or a delay, and an enhanced authentication. A positive `sessionExpiry` still keeps the
+session, but the broker decides for how long.
 
 ### Publishing
 
@@ -949,6 +1016,7 @@ connection or its keep-alive.
 | `receive()` | Your own threads | Yes |
 | Connection listener, metrics listener | A thread of its own for each listener, one notification at a time | Briefly. A listener that falls behind loses its oldest notifications |
 | Credentials supplier | A thread of the client, before each connection attempt | Within the connection timeout |
+| Enhanced authentication | A thread of the client, one call at a time | Yes, within the connection timeout while connecting. A new connection sends nothing until `accepted` returns |
 | Continuations of a returned future, such as `thenApply` or `whenComplete` | A thread of the client, whatever executors you chose for handlers, or your own thread when the future has already completed as you attach them | Yes, with the cautions below |
 
 - A continuation does not run on the thread that started the operation. A `publish()` that a
@@ -1109,11 +1177,12 @@ refuses work or ends a connection, `refusals()` and `overloads()` name it.
 | `sessionExpiry(...)` | Zero: a fresh session for each connection | Keep the session across this client object's connections; see [sessions](#keeping-a-session-between-connections). |
 | `sessionFile(...)` | None: a new client object starts a new session | Continue the session in the next client object, for example after a restart; see [Continuing a session after a restart](#continuing-a-session-after-a-restart). |
 | `keepAlive(...)` | 60 seconds | Detect a dead connection sooner, or send less traffic. Zero turns keep-alive off. |
-| `connectionTimeout(...)` | 30 seconds | Bound how long a connection may take to set up, from fetching credentials to the broker's answer. |
-| `responseTimeout(...)` | 60 seconds | Bound how long the broker takes to answer a subscription request or a step of a QoS 1 or 2 publication; expiry ends the connection. It is not a deadline for the whole `publish()`. |
+| `connectionTimeout(...)` | 30 seconds | Bound how long a connection may take to set up, from fetching credentials to the broker's answer, or, with an enhanced authentication, to the return of its `accepted`. |
+| `responseTimeout(...)` | 60 seconds | Bound how long the broker takes to answer a subscription request, a step of a QoS 1 or 2 publication, or a step of a re-authentication; expiry ends the connection. It is not a deadline for the whole `publish()`. |
 | `reconnectPolicy(...)` | Delays from 1 to 120 seconds; a failed first attempt is not retried | Change the delays, retry the first attempt, or turn reconnection off; see [Choosing when to reconnect](#choosing-when-to-reconnect). |
 
-Credentials, TLS, the Will, and the listeners are described where they are used.
+Credentials, enhanced authentication, TLS, the Will, and the listeners are described where
+they are used.
 `transportFactory(...)` and `timerScheduler(...)` replace the network transport and the timer,
 for special integrations and for [tests](hato-testkit/README.md); the
 [builder](hato/src/main/java/org/mqtt4j/hato/MqttClientBuilder.java) describes every setting.
@@ -1152,7 +1221,7 @@ void main() throws IOException {
 ```
 
 Each start creates an independent broker. `MqttBroker.builder()` sets the addresses, TLS, the
-name, the limits, the authenticator, and the listener before `start()`, which throws
+name, the limits, the authenticators, and the listener before `start()`, which throws
 `IOException` if it cannot open a listening socket. Leaving the block closes the broker, which
 disconnects its clients at once; [Stopping the broker](#stopping-the-broker) shows how to let
 them receive what waits for them first.
@@ -1161,8 +1230,8 @@ them receive what waits for them first.
 
 A Hato client in the same JVM reaches the broker by its URI, `inproc://` and the broker's name,
 which `broker.uri()` returns. The client passes its packets to the broker in memory, without a
-socket, and otherwise works as over TCP: the broker checks it with the same authenticator,
-which sees no remote address, and holds it to the same limits.
+socket, and otherwise works as over TCP: the broker checks it with the same authenticators,
+which see no remote address, and holds it to the same limits.
 
 ```java
 try (
@@ -1192,11 +1261,12 @@ them their own ports.
 ### Opening the broker to a network
 
 By default, the broker listens only at the loopback address, so only programs on the same
-machine reach it, and it accepts every client. `listen(address)` sets another address and
-port; `new InetSocketAddress(1883)` listens on every interface. A broker that listens beyond
-the loopback address needs an [authenticator](#checking-clients-and-their-topics) to decide on
-its clients, or `allowAnonymous()` to accept every client anyway; without either, `start()`
-refuses the address.
+machine reach it, and it checks none of its clients. `listen(address)` sets another address
+and port; `new InetSocketAddress(1883)` listens on every interface. A broker that listens
+beyond the loopback address needs an [authenticator](#checking-clients-and-their-topics) or an
+[enhanced authenticator](#authenticating-clients-in-several-steps-mqtt-50) to decide on its
+clients, or `allowAnonymous()` to accept clients unchecked anyway; without one of them,
+`start()` refuses the address.
 
 ```java
 MqttBroker broker = MqttBroker.builder()
@@ -1207,9 +1277,13 @@ MqttBroker broker = MqttBroker.builder()
 
 ### Checking clients and their topics
 
-An `Authenticator` decides on each client that connects. It returns a `Decision` that refuses
-the client, or accepts it with a `Scope`: the topics that the client may publish to, and the
-filters within which it may subscribe.
+An `Authenticator` decides on each client that connects without an Authentication Method, as
+every client does that uses no MQTT 5.0 enhanced authentication. A client that names a method
+never meets it: the
+[enhanced authenticator](#authenticating-clients-in-several-steps-mqtt-50) of that method
+decides instead, and without one the broker refuses the client. The `Authenticator` returns a
+`Decision` that refuses the client, or accepts it with a `Scope`: the topics that the client
+may publish to, and the filters within which it may subscribe.
 
 ```java
 Authenticator authenticator = request -> {
@@ -1247,6 +1321,87 @@ Authenticator authenticator = request -> {
 - A client that you [disconnect](#watching-and-managing-clients) meets the authenticator again
   when it reconnects, so refusing it then keeps it out.
 
+#### Authenticating clients in several steps (MQTT 5.0)
+
+An MQTT 5.0 client can name an Authentication Method in its CONNECT, such as a SASL mechanism,
+and prove itself in an exchange of AUTH packets (enhanced authentication).
+`enhancedAuthenticator(method, authenticator)` registers your `EnhancedAuthenticator` for the
+clients that name `method`. Hato brings no method of its own: the authenticator wraps the
+mechanism that you use, such as a `SaslServer` of your SASL library, or your own check of a
+token.
+
+```java
+EnhancedAuthenticator authenticator = request -> {
+    // One exchange for each CONNECT that names the method.
+    SaslServer sasl = newSaslServer();
+    return input -> {
+        byte[] reply;
+        try {
+            reply = sasl.evaluateResponse(input.data().orElse(new byte[0]));
+        } catch (SaslException failure) {
+            if (isWrongCredentials(failure)) {
+                return InitialStep.refuseBadCredentials();
+            }
+            // Anything else is a failure of your application, such as credentials that you
+            // cannot read.
+            throw failure;
+        }
+        if (!sasl.isComplete()) {
+            // The broker sends the challenge in an AUTH packet, and calls again with
+            // the client's answer.
+            return InitialStep.challenge(reply);
+        }
+        String device = sasl.getAuthorizationID();
+        if (!device.equals(request.clientId())) {
+            return InitialStep.refuseNotAuthorized();
+        }
+        InitialStep.Accepted accepted = InitialStep.accept(scopeOf(device));
+        return reply == null ? accepted : accepted.withData(reply);
+    };
+};
+MqttBroker broker = MqttBroker.builder()
+        .listen(new InetSocketAddress(1883))
+        .enhancedAuthenticator(method, authenticator)
+        .start();
+```
+
+- The broker calls the exchange with the authentication data of the CONNECT, and then with
+  that of each AUTH packet of the client, one call at a time. It asks apart from its I/O and
+  its other clients, so a step may block. `authenticationTimeout(...)` limits the whole
+  authentication of a CONNECT, with the time that the client takes to answer.
+- A step that throws refuses the client as a failure of your application, not as wrong
+  credentials. So return a refusal only where your mechanism lets you tell that the
+  credentials are wrong, or where your own code refused the client, and rethrow everything
+  else. A `SaslException` alone does not tell: it also reports a failure of your own
+  callbacks, such as credentials that you cannot read, and a failure of the mechanism itself.
+  The example goes by what its callbacks know, tells a wrong answer of the client only for
+  two mechanisms of the JDK, and rethrows the rest.
+- A step that accepts gives the client its scope, as an `Authenticator` does. The mechanism
+  proves who the client is, not that the client identifier is its own, so check that it may use
+  the identifier before you accept it: it takes over the session of that identifier.
+- A client that names the method meets only this authenticator, and never the
+  `Authenticator`. So a check that is to hold for every client, such as a list of the devices
+  that you keep out, belongs in both.
+- The clients that name no method, as every MQTT 3.1.1 client, go to the `Authenticator`. A
+  broker with enhanced authenticators and no `Authenticator` refuses them, your own
+  [clients in the same JVM](#connecting-clients-in-the-same-jvm) included, unless
+  `allowAnonymous()` has it accept them. For your clients in the same JVM, give them the
+  method as well, or add an `Authenticator` that accepts the requests without a
+  `remoteAddress()` and refuses the others.
+- A client that names a method which has no authenticator is refused, also with
+  `allowAnonymous()`.
+- `accepted.withReauthentication(...)` lets the client authenticate again on its connection;
+  without it, the broker closes the connection of a client that asks to. A re-authentication
+  never changes the scope, and the broker does not look into the exchange: it is your code
+  that keeps a renewal to the same identity, and refuses any other.
+- `accepted.withValidUntil(time)` closes the connection at that time, as when a token runs
+  out, unless a re-authentication has set another time by then, with
+  `renewed.withValidUntil(...)`. One that is still under way sets none, so have your clients
+  authenticate again well before, and avoid giving many connections the same time.
+
+[AuthenticateWithSasl](examples/src/main/java/org/mqtt4j/hato/examples/AuthenticateWithSasl.java)
+is a complete program, with re-authentication and the client's end.
+
 ### Listening with TLS
 
 `listenTls(address, context)` has the broker listen with TLS, alone or next to a plain listener
@@ -1279,8 +1434,8 @@ MqttBroker broker = MqttBroker.builder()
 - Nothing checks a client's certificate again while its connection lasts. To end the
   connections whose certificates expire or are revoked meanwhile, use `disconnect(connection)`.
 - A trust manager that waits, as for a revocation check over the network, holds up the
-  handshakes of the clients that connect meanwhile. Checking revocation in the authenticator,
-  which the broker asks on every CONNECT and which may take its time, avoids that.
+  handshakes of the clients that connect meanwhile. Checking revocation in the authenticator
+  that decides on the client, which may take its time, avoids that.
 
 ### What the broker supports
 
@@ -1291,8 +1446,8 @@ The broker supports MQTT 3.1.1 and 5.0 with:
 - Sessions that outlive their connections
 - The MQTT 5.0 subscription options, message expiry, and Will delay
 - Shared subscriptions, `$share/{group}/{filter}`, also from MQTT 3.1.1 clients
-
-It does not support MQTT 5.0 enhanced authentication.
+- MQTT 5.0 enhanced authentication and re-authentication, with the methods that your
+  application [provides](#authenticating-clients-in-several-steps-mqtt-50)
 
 Everything lives in memory: sessions, retained messages, and the messages that wait for
 clients are lost when the broker stops, and an acknowledgement does not mean that a message has
@@ -1379,8 +1534,9 @@ which the listener's `onFailed` hears of.
 | `listen(address)` | The loopback address, on a port that the system assigns | Listen at a fixed port, or beyond the loopback address; see [Opening the broker to a network](#opening-the-broker-to-a-network). |
 | `listenTls(address, context)`, `sslParameters(...)` | No TLS listener | Listen with TLS; see [Listening with TLS](#listening-with-tls). |
 | `name(...)` | `hato-` and a number | Give clients in the same JVM a fixed URI, such as one from your configuration. |
-| `authenticator(...)` | None: every client is accepted | Check clients and their topics; see [Checking clients and their topics](#checking-clients-and-their-topics). |
-| `authenticationTimeout(...)` | 10 seconds | Give the authenticator more or less time for a decision. |
+| `authenticator(...)` | None: a client without an Authentication Method is accepted unchecked; with an enhanced authenticator, only if `allowAnonymous()` is set | Check the clients that name no Authentication Method, and their topics; see [Checking clients and their topics](#checking-clients-and-their-topics). |
+| `enhancedAuthenticator(method, ...)` | None: a client that names a method is refused | Authenticate MQTT 5.0 clients in several steps; see [Authenticating clients in several steps](#authenticating-clients-in-several-steps-mqtt-50). |
+| `authenticationTimeout(...)` | 10 seconds | Give an authenticator more or less time for a decision, or a client for its authentication. |
 | `listener(...)` | None | Hear of clients and failures; see [Watching and managing clients](#watching-and-managing-clients). |
 | `recordClientActivity()` | Off | Show what each client published and received in `clients()`; see [Watching and managing clients](#watching-and-managing-clients). |
 | `maxConnections(n)` | 10,000 clients | Serve more clients at once, or fewer. |

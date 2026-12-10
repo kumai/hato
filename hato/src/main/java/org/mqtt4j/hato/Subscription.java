@@ -61,7 +61,8 @@ public interface Subscription extends AutoCloseable {
     /// Removal is accepted while disconnected or connecting and survives connection loss.
     /// With no connection and a nonpersistent session it completes locally. A persistent session
     /// waits for a later connection: UNSUBACK confirms removal when the broker retained the
-    /// session, and a CONNACK with [ConnAck#sessionPresent()] false confirms it otherwise.
+    /// session, and a connection established with [ConnAck#sessionPresent()] false confirms it
+    /// otherwise.
     /// Removal waits for send capacity. When SUBACK is pending, removal waits for that response
     /// before sending UNSUBSCRIBE; a refusal also confirms removal. An UNSUBSCRIBE larger than
     /// [ConnAck#maximumPacketSize()] is not sent, and removal is confirmed locally; only a
@@ -136,7 +137,7 @@ public interface Subscription extends AutoCloseable {
     /// rejection or failure of that future neither cancels removal nor resumes local delivery.
     /// The closed subscription continues to count against subscription capacity and
     /// prevents registering the same filter again or, when either filter is shared, an
-    /// overlapping one until removal is confirmed: UNSUBACK, a successful CONNACK with
+    /// overlapping one until removal is confirmed: UNSUBACK, a connection established with
     /// [ConnAck#sessionPresent()] false, or the end of a nonpersistent connection. Without a
     /// connection, a nonpersistent session confirms removal locally. Messages that still arrive
     /// for it are discarded, and QoS 1 and 2 messages are acknowledged. This applies to both

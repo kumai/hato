@@ -499,9 +499,12 @@ public final class MqttClientBuilder {
 
     /// Deadline for establishing each connection: credentials, which an attempt evaluates before
     /// its first connection, transport establishment (including any TLS handshake), and
-    /// CONNACK. Also bounds each DISCONNECT write. An MQTT 3.1.1 attempt that replaces a broker
-    /// session, as [MqttClient#connect()] describes, applies it to each of its connections and
-    /// DISCONNECT writes, so it can take several times this duration.
+    /// CONNACK. With an [EnhancedAuthentication], it covers the calls of the authentication and
+    /// the AUTH packets as well, up to the call that accepts the CONNACK, and an AUTH packet
+    /// from the broker does not extend it. Also bounds each DISCONNECT write. An MQTT 3.1.1
+    /// attempt that replaces a broker session, as [MqttClient#connect()] describes, applies it
+    /// to each of its connections and DISCONNECT writes, so it can take several times this
+    /// duration.
     /// Defaults to 30 seconds. Must be positive and no greater than 2147483647 milliseconds.
     ///
     /// @param value

@@ -28,9 +28,9 @@ import org.mqtt4j.hato.Topic;
 /// is cleared before the next call.
 public interface BrokerListener {
 
-    /// Called when the broker has accepted a client, after the [Authenticator], if any, has
-    /// accepted it, once the broker has queued its CONNACK. A connection that the broker refuses
-    /// is not reported.
+    /// Called when the broker has accepted a client, after its [Authenticator] or
+    /// [EnhancedAuthenticator], if any, has accepted it, once the broker has queued its CONNACK.
+    /// A connection that the broker refuses is not reported.
     ///
     /// @param connection
     ///   the client's connection, which the notification of its end carries again

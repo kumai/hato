@@ -18,10 +18,11 @@ import static java.util.Objects.requireNonNull;
 
 /// An MQTT 3.1.1 and 5.0 broker that runs inside the application.
 ///
-/// [#builder()] sets the addresses, TLS, the name, the limits, the [Authenticator], and the
-/// [BrokerListener], and [#start()] starts a broker with the defaults. Each start creates an
-/// independent broker. Its methods are safe to call concurrently from any thread. The broker
-/// keeps all of its state in memory, and all of it is lost when the broker stops.
+/// [#builder()] sets the addresses, TLS, the name, the limits, the authentication of the
+/// clients, and the [BrokerListener], and [#start()] starts a broker with the defaults. Each
+/// start creates an independent broker. Its methods are safe to call concurrently from any
+/// thread. The broker keeps all of its state in memory, and all of it is lost when the broker
+/// stops.
 ///
 /// ## Sessions
 ///
@@ -79,14 +80,13 @@ import static java.util.Objects.requireNonNull;
 ///
 /// ## MQTT 5.0
 ///
-/// MQTT 5.0 support leaves out enhanced authentication. A positive
-/// Session Expiry Interval makes a session persistent, as Clean Session false does, and Clean
-/// Start false resumes it. The session ends once that many seconds have passed since its last
-/// connection ended; the client's DISCONNECT can change the interval, though not from 0. The
-/// broker bounds how long a session outlives its connection: a client that asks for longer, as
-/// with 0xFFFFFFFF, gets that bound and learns it from the Session Expiry Interval in CONNACK,
-/// and a Clean Session false session of MQTT 3.1.1 ends when the bound has passed. A session
-/// resumes only with the protocol version that created it. An empty client identifier is
+/// A positive Session Expiry Interval makes a session persistent, as Clean Session false does,
+/// and Clean Start false resumes it. The session ends once that many seconds have passed since
+/// its last connection ended; the client's DISCONNECT can change the interval, though not from
+/// 0. The broker bounds how long a session outlives its connection: a client that asks for
+/// longer, as with 0xFFFFFFFF, gets that bound and learns it from the Session Expiry Interval in
+/// CONNACK, and a Clean Session false session of MQTT 3.1.1 ends when the bound has passed. A
+/// session resumes only with the protocol version that created it. An empty client identifier is
 /// assigned and returned in CONNACK. Publication properties reach MQTT 5.0 subscribers unchanged
 /// and are dropped for MQTT 3.1.1 subscribers, except that a Message Expiry Interval arrives less
 /// the whole seconds that the message waited in the broker. A copy whose lifetime passed before
@@ -120,8 +120,9 @@ import static java.util.Objects.requireNonNull;
 /// session changes, with Implementation specific error where that fits, and a SUBSCRIBE or
 /// UNSUBSCRIBE whose answer does not fit ends the connection with Packet too large before it is
 /// carried out. A refusal or DISCONNECT that does not fit is left out. An Authentication Method
-/// is refused with Bad authentication method. AUTH, or a PUBLISH with a Subscription Identifier
-/// or an invalid Topic Alias, closes the connection. A PUBREC with a failure reason code ends
+/// without an [EnhancedAuthenticator] is refused with Bad authentication method, and an AUTH
+/// from a client that connected without a method closes the connection, as does a PUBLISH with
+/// a Subscription Identifier or an invalid Topic Alias. A PUBREC with a failure reason code ends
 /// the QoS 2 delivery without PUBREL. Before it closes an MQTT 5.0 connection for a malformed or
 /// forbidden packet, an expired keep-alive, or another connection with the same client
 /// identifier, the broker sends DISCONNECT with the reason code; a peer that stops reading may
@@ -177,19 +178,28 @@ import static java.util.Objects.requireNonNull;
 ///
 /// ## Authentication and authorization
 ///
-/// An [Authenticator] decides on every client that connects, and on what it may publish and
-/// subscribe to; without one, credentials are not checked. A broker listens beyond the loopback
-/// address only with an authenticator, or when [MqttBrokerBuilder#allowAnonymous()] lets it
-/// accept clients without one.
+/// An [Authenticator] decides on every client that connects without an Authentication Method,
+/// and on what it may publish and subscribe to. An [EnhancedAuthenticator] does so for the MQTT
+/// 5.0 clients that connect with its method, in an exchange of authentication data with the
+/// client; it can also let a client authenticate again on its connection, and say until when
+/// an authentication is valid. Hato brings no method of its own: the application provides the
+/// authenticator of each method that its clients use.
+///
+/// Without either of the two, credentials are not checked. A broker listens beyond the loopback
+/// address only with one of them, or when [MqttBrokerBuilder#allowAnonymous()] lets it accept
+/// clients without a check. A broker that has only enhanced authenticators refuses the clients
+/// that connect without a method, the application's own clients in the same JVM among them,
+/// unless [MqttBrokerBuilder#allowAnonymous()] has it accept them; see
+/// [MqttBrokerBuilder#enhancedAuthenticator(String, EnhancedAuthenticator)].
 ///
 /// ## TLS
 ///
 /// [MqttBrokerBuilder#listenTls(InetSocketAddress, javax.net.ssl.SSLContext)] has the broker
 /// listen with TLS, alone or next to a plain listener on another port, and [#tlsPort()] tells
-/// its port. The broker can ask the clients for certificates, which the [Authenticator] then
-/// sees, along with whether a client came through TLS. A client whose handshake fails, or that
-/// does not finish it and send its CONNECT in time, loses its connection, and so does one that
-/// asks for a new handshake once it has connected.
+/// its port. The broker can ask the clients for certificates, which an [Authenticator.Request]
+/// then shows, along with whether a client came through TLS. A client whose handshake fails, or
+/// that does not finish it and send its CONNECT in time, loses its connection, and so does one
+/// that asks for a new handshake once it has connected.
 ///
 /// ## Clients in the same JVM
 ///
