@@ -2385,7 +2385,9 @@ final class Session implements Subscriber {
         outstanding.clear();
         outstandingCount = 0;
         Connection peer = connection;
-        if (peer == null) {
+        // A connection that has begun to end takes nothing more, so what an earlier connection
+        // sent first stays as it is for a later one, whatever this one would have taken.
+        if (peer == null || peer.isEnded()) {
             return;
         }
         // A publication that an earlier connection sent first can be larger than the new one

@@ -1,5 +1,6 @@
 package org.mqtt4j.hato.broker.internal;
 
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
@@ -258,15 +259,28 @@ final class InitialAuthentication {
                     done.accept(false);
                     return;
                 }
+                var again = new Reauthentications(
+                        connection,
+                        routing,
+                        method,
+                        accepted.reauthentication().orElse(null)
+                );
+                // The first of the checks on an acceptance: an authentication that is valid no
+                // longer accepts no client.
+                Instant validUntil = accepted.validUntil().orElse(null);
+                if (validUntil != null && !again.validUntil(validUntil)) {
+                    connection.refuse(
+                            ReasonCode.NOT_AUTHORIZED,
+                            "client '" + asked.clientId() + "' for an authentication with its"
+                                    + " method '" + method + "' that had expired"
+                    );
+                    done.accept(false);
+                    return;
+                }
                 client.accept(
                         accepted.scope(),
                         properties(method, accepted.data().orElse(null)),
-                        new Reauthentications(
-                                connection,
-                                routing,
-                                method,
-                                accepted.reauthentication().orElse(null)
-                        ),
+                        again,
                         request,
                         asked.clientId(),
                         offered,

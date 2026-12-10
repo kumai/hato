@@ -1471,15 +1471,31 @@ final class Connection {
     // closes it. A client whose CONNECT still waits to be accepted or refused has had no CONNACK,
     // before which a server sends no DISCONNECT, so its CONNACK tells it of such a packet.
     void failed(String operation, Throwable failure) {
+        failed(operation, failure, () -> true);
+    }
+
+    // Ends the connection as above if `due` says so, and leaves it as it is otherwise. `due`
+    // runs under the connection's monitor, in the hold in which the connection ends, so that
+    // what it finds holds as the connection ends: no packet of the client's arrives in
+    // between. The end goes to the session outside that hold, which takes the session's inbox.
+    void failed(String operation, Throwable failure, BooleanSupplier due) {
         String reason = failureReason(operation, failure);
         DisconnectReason kind = switch (failure) {
             case PacketDecodeException _ -> DisconnectReason.PROTOCOL_ERROR;
             case IOException _ -> DisconnectReason.CONNECTION_LOST;
             default -> DisconnectReason.BROKER_ERROR;
         };
-        if (failure instanceof PacketDecodeException violation
-                && !refusedUndecided(violation.reasonCode(), reason)) {
-            disconnect(violation.reasonCode(), reason, kind);
+        synchronized (this) {
+            if (!due.getAsBoolean()) {
+                return;
+            }
+            if (failure instanceof PacketDecodeException violation
+                    && !refusedUndecided(violation.reasonCode(), reason)) {
+                disconnect(violation.reasonCode(), reason, kind);
+            }
+            if (lastPacket == null) {
+                terminate(reason, kind);
+            }
         }
         if (!endsWithLastPacket()) {
             close(reason, kind);

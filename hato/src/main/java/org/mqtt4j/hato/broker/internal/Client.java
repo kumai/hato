@@ -626,6 +626,13 @@ final class Client {
             return false;
         }
         long now = settings.scheduler().nanoTime();
+        // Before the session changes: a client that hears of its acceptance has the time of its
+        // authentication counted, and one whose time finds no timer takes nothing over.
+        Reauthentications again = reauthentications;
+        if (again != null && !again.accepted(actor, now)) {
+            actor.leaveIfUnused();
+            return false;
+        }
         // An expired session is gone, for resuming and for the limit alike, and the Will that
         // waits with it goes out, even if its timer has not come yet.
         if (actor.expired(now)) {
@@ -744,6 +751,11 @@ final class Client {
             if ((placed || keep) && !actor.kept()) {
                 routing.freePersistentPlace();
             }
+        }
+        // A connection whose authentication was valid no longer as the session came to it ends
+        // behind its CONNACK, ahead of what the session would send it.
+        if (again != null) {
+            again.attached(now);
         }
         // CONNACK, retransmissions, and queued deliveries stay ahead of later publications,
         // including the Will of the connection that this one took over and the Will that

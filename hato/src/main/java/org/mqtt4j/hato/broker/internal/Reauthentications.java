@@ -1,6 +1,7 @@
 package org.mqtt4j.hato.broker.internal;
 
 import java.time.Duration;
+import java.time.Instant;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -50,9 +51,26 @@ import static java.util.Objects.requireNonNull;
 // connection of that client ends. The connection's reader has reserved room for the answer to
 // each AUTH that it hands over, as for any request, and the room of an AUTH that goes to a step
 // goes back once the step's result has had its answer.
+//
+// The connection has the time until which its authentication is valid from here too, if the
+// application gave one: with the step that accepted the client, and with each step that renews
+// the authentication, whose time takes the place of the one before. The broker reads the system
+// clock once for each, as the step that accepts the client returns and as the session comes to
+// the result of a renewal, and counts what remains by its own clock from then on. Once that is
+// over, the connection ends, whatever a re-authentication is at: the timer only
+// tells the session's actor, which ends the connection in its order, as it sets the time of a
+// renewal in its order. Whichever of the two the actor comes to first decides: a renewal after
+// the end finds its result dropped, and the end that an earlier time asked for does nothing after
+// a renewal with a time of its own. A time that is over as the session comes to take the
+// connection ends it in that turn of the actor, behind its CONNACK. No end of a time ends the
+// connection of a client that has left with a DISCONNECT by then, which is for that DISCONNECT
+// to end, as with the result of a step, and neither does a failure of the broker's on the way.
 final class Reauthentications {
 
     private static final Log log = Log.of(Reauthentications.class);
+
+    // The longest time that the broker's clock counts, some 292 years.
+    private static final Duration LONGEST = Duration.ofNanos(Long.MAX_VALUE);
 
     private final Connection connection;
 
@@ -76,7 +94,9 @@ final class Reauthentications {
     private boolean underWay;
 
     // Whether the client's DISCONNECT has arrived, guarded by the connection's monitor. From
-    // then on the result of a step sends no AUTH, begins no wait and ends no connection.
+    // then on the result of a step sends no AUTH, begins no wait and ends no connection, and
+    // neither does a validity that is over, nor a failure of the broker's in acting on either
+    // or in the timer of the client's answer.
     private boolean left;
 
     // The application's exchange of the re-authentication that goes on, from the step that
@@ -105,6 +125,21 @@ final class Reauthentications {
     // other AUTH goes to no step, whenever the actor comes to it. Guarded by the connection's
     // monitor.
     private Packet.@Nullable Auth admitted;
+
+    // Whether the step that accepted the client gave its authentication a time until which it
+    // is valid, and that time by the broker's clock. The thread of that step writes both before
+    // the acceptance goes to the session's actor, which reads them as it accepts the connection.
+    private boolean limited;
+
+    private long until;
+
+    // How many times the connection's validity has had a time set. Only the session's actor
+    // counts, and only the timer of the last time ends the connection.
+    private long validities;
+
+    // The timer of the time that the connection's validity has now, guarded by the connection's
+    // monitor; null without one. The connection stops it as it begins to end.
+    private Timer.@Nullable Cancellable validity;
 
     // The re-authentications of the client of `connection`, which names `method` in each of
     // them and begins each with `entry`, if the application gave one.
@@ -217,14 +252,65 @@ final class Reauthentications {
     }
 
     // Takes the step that waits for a thread out of the queue, if one does, and stops the timer
-    // of the client's answer, as the connection begins to end. A step that a thread has taken up
-    // already finds its result dropped. Any thread, under the connection's monitor.
+    // of the client's answer and that of the connection's validity, as the connection begins to
+    // end. A step that a thread has taken up already finds its result dropped. Any thread, under
+    // the connection's monitor.
     void letGo() {
         Step step = waiting.getAndSet(null);
         if (step != null) {
             steps.remove(step);
         }
         cancelDeadline();
+        cancelValidity();
+    }
+
+    // Notes that the step which accepts the client says that its authentication is valid until
+    // `time`, and returns false if that time has come already, which refuses the client. What
+    // remains of it counts from here, where the broker takes the step, though the connection
+    // has its timer only as the session comes to take it (see accepted). The thread of the
+    // step, before the acceptance goes to the session's actor.
+    boolean validUntil(Instant time) {
+        long remaining = remaining(time);
+        if (remaining == 0) {
+            return false;
+        }
+        limited = true;
+        until = scheduler.nanoTime() + remaining;
+        return true;
+    }
+
+    // Has the validity that the acceptance gave the connection, if it gave one, end the
+    // connection once what remains of it at `now`, by the broker's clock, is over. Runs on the
+    // actor of `owner`, as the session comes to take the connection and before it changes
+    // anything for that. Returns false if the connection is to take nothing over: the timer of
+    // that time cannot start, which ends the connection here, or the connection has begun to
+    // end by the time that the timer is set. The client hears of no acceptance whose time
+    // nothing counts, and the session stays as it was, with the connection that it has.
+    boolean accepted(Session owner, long now) {
+        if (!limited) {
+            return true;
+        }
+        try {
+            return validFor(owner, Math.max(0, until - now));
+        } catch (Throwable failure) {
+            connection.failed("authentication validity", failure);
+            return false;
+        }
+    }
+
+    // Ends the connection, which the session has just taken with its CONNACK, if the validity
+    // that the acceptance gave it was over at `now`, by the broker's clock, when the session
+    // came to take it. The end comes in the session's turn that took the connection, behind
+    // the CONNACK and ahead of whatever the session has for the client, which waits for the
+    // client's next connection. Runs on the session's actor.
+    void attached(long now) {
+        if (limited && until - now <= 0) {
+            end(
+                    ReasonCode.MAXIMUM_CONNECT_TIME,
+                    "authentication expired before its session took the connection",
+                    DisconnectReason.AUTHENTICATION_EXPIRED
+            );
+        }
     }
 
     // Whether `auth` is the AUTH that goes to a step, by what the connection was at when it
@@ -308,30 +394,28 @@ final class Reauthentications {
             exchange = null;
         }
         RenewalStep returned = result;
-        step.owner.post(() -> act(returned), Session.ELSEWHERE);
+        step.owner.post(() -> act(step.owner, returned), Session.ELSEWHERE);
     }
 
     // Acts on `result`, the step that the application returned, null for none: an exception, or
-    // a step that broke the application's contract. Runs on the session's actor, and gives back
-    // the room for the answer to the client's AUTH that the step was for. A connection that has
-    // begun to end sends nothing more, which drops the result, and so does a client that has
-    // left with a DISCONNECT, to which the session comes later. A failure in acting on a result
-    // ends the connection, as one in handling a packet does.
+    // a step that broke the application's contract. Runs on the actor of `owner`, the session of
+    // the connection, and gives back the room for the answer to the client's AUTH that the step
+    // was for. A connection that has begun to end sends nothing more, which drops the result, and
+    // so does a client that has left with a DISCONNECT, to which the session comes later. A
+    // failure in acting on a result ends the connection, as one in handling a packet does,
+    // unless the client has left.
     //
     // The state changes in the same hold of the connection's monitor that hands the AUTH to the
     // connection's send (see Connection.respond): an AUTH or a DISCONNECT of the client's has
     // arrived either before both, by the state that the result found, or after both.
-    private void act(@Nullable RenewalStep result) {
+    private void act(Session owner, @Nullable RenewalStep result) {
         try {
             switch (result) {
                 case RenewalStep.Challenge challenge -> connection.respond(
                         auth(ReasonCode.CONTINUE_AUTHENTICATION, challenge.data().orElse(null)),
                         this::awaitsAnswer
                 );
-                case RenewalStep.Renewed renewed -> connection.respond(
-                        auth(ReasonCode.SUCCESS, renewed.data().orElse(null)),
-                        this::ends
-                );
+                case RenewalStep.Renewed renewed -> renew(owner, renewed);
                 case RenewalStep.Refused _ -> end(
                         ReasonCode.NOT_AUTHORIZED,
                         "re-authentication refused by the authenticator of method '" + method + "'",
@@ -345,9 +429,96 @@ final class Reauthentications {
                 );
             }
         } catch (Throwable failure) {
-            connection.failed("re-authentication", failure);
+            fail("re-authentication", failure);
         } finally {
             connection.responseSettled();
+        }
+    }
+
+    // Tells the client with an AUTH that `renewed` has renewed its authentication. A time until
+    // which `renewed` says that the authentication is valid takes the place of the connection's
+    // before that, and ends the connection instead if it has come already. A connection keeps
+    // the time that it had, or stays without one, when `renewed` has none. Runs on the actor of
+    // `owner`.
+    private void renew(Session owner, RenewalStep.Renewed renewed) {
+        Instant time = renewed.validUntil().orElse(null);
+        if (time != null) {
+            long remaining = remaining(time);
+            if (remaining == 0) {
+                end(
+                        ReasonCode.MAXIMUM_CONNECT_TIME,
+                        "re-authentication renewed by the authenticator of method '" + method
+                                + "' until a time that had passed",
+                        DisconnectReason.AUTHENTICATION_EXPIRED
+                );
+                return;
+            }
+            validFor(owner, remaining);
+        }
+        connection.respond(auth(ReasonCode.SUCCESS, renewed.data().orElse(null)), this::ends);
+    }
+
+    // How long the system clock leaves until `time`, in nanoseconds: nothing for a time that has
+    // come, and no more than the broker's clock counts.
+    private static long remaining(Instant time) {
+        Duration remaining = Duration.between(Instant.now(), time);
+        if (!remaining.isPositive()) {
+            return 0;
+        }
+        return (remaining.compareTo(LONGEST) < 0) ? remaining.toNanos() : Long.MAX_VALUE;
+    }
+
+    // Has the connection's validity end `remaining` nanoseconds from now, in place of the time
+    // that it had, and returns false if the connection has begun to end, which has no timer.
+    // Runs on the actor of `owner`, and sets the timer outside the connection's monitor: a
+    // timer may run what is due already where it is set, and what the timer runs takes the
+    // session's inbox, which no thread takes under that monitor.
+    private boolean validFor(Session owner, long remaining) {
+        long mine = ++validities;
+        synchronized (connection) {
+            cancelValidity();
+        }
+        Timer.Cancellable timer = scheduler.schedule(
+                Duration.ofNanos(remaining),
+                () -> validityDue(owner, mine)
+        );
+        synchronized (connection) {
+            // A connection that has begun to end found no timer to stop then.
+            if (connection.isEnded()) {
+                connection.cancel(timer);
+                return false;
+            }
+            validity = timer;
+            return true;
+        }
+    }
+
+    // Tells the actor of `owner` that the time of the connection's validity `which` has come, on
+    // the timer's thread, which waits for no session. A connection whose session cannot hear of
+    // it ends here.
+    private void validityDue(Session owner, long which) {
+        try {
+            owner.post(() -> validityOver(which), Session.ELSEWHERE);
+        } catch (Throwable failure) {
+            fail("authentication validity", failure);
+        }
+    }
+
+    // Ends the connection, whose validity `which` is over, unless a renewal has set another
+    // time since or the client has left. A re-authentication that goes on ends with it. Runs on
+    // the session's actor.
+    private void validityOver(long which) {
+        if (which != validities) {
+            return;
+        }
+        synchronized (connection) {
+            end(
+                    ReasonCode.MAXIMUM_CONNECT_TIME,
+                    underWay
+                            ? "authentication expired before its re-authentication ended"
+                            : "authentication expired",
+                    DisconnectReason.AUTHENTICATION_EXPIRED
+            );
         }
     }
 
@@ -386,8 +557,8 @@ final class Reauthentications {
         return true;
     }
 
-    // Ends the connection for a step that did not renew the authentication, unless the client
-    // has left.
+    // Ends the connection for a step that did not renew the authentication, or for a validity
+    // that is over, unless the client has left.
     private void end(ReasonCode reasonCode, String reason, DisconnectReason kind) {
         synchronized (connection) {
             if (!left) {
@@ -396,10 +567,18 @@ final class Reauthentications {
         }
     }
 
+    // Ends the connection for `failure` of the broker's in `operation`, unless the client has
+    // left: the connection looks at that as it ends, in one hold of its monitor, so that a
+    // DISCONNECT has arrived before both or arrives after both.
+    private void fail(String operation, Throwable failure) {
+        connection.failed(operation, failure, () -> !left);
+    }
+
     // Looks at the wait for the client's answer once its time has passed, on the timer's thread.
     // The time decides, not the timer: one that comes after an answer in time, or during the
     // wait for a later answer, changes nothing, and what arrives after its time while the timer
-    // is late ends the connection as it arrives (see arrived).
+    // is late ends the connection as it arrives (see arrived). A clock that the timer cannot
+    // read ends the connection, which would wait without a limit, unless the client has left.
     private void answerDue() {
         try {
             synchronized (connection) {
@@ -409,7 +588,7 @@ final class Reauthentications {
                 }
             }
         } catch (Throwable failure) {
-            connection.failed("re-authentication", failure);
+            fail("re-authentication", failure);
         }
     }
 
@@ -427,6 +606,15 @@ final class Reauthentications {
     private void cancelDeadline() {
         Timer.Cancellable task = deadline;
         deadline = null;
+        if (task != null) {
+            connection.cancel(task);
+        }
+    }
+
+    // Called under the connection's monitor.
+    private void cancelValidity() {
+        Timer.Cancellable task = validity;
+        validity = null;
         if (task != null) {
             connection.cancel(task);
         }

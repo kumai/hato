@@ -1,7 +1,10 @@
 package org.mqtt4j.hato.broker.internal;
 
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
 import java.net.URI;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -13,6 +16,7 @@ import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
 
+import org.mqtt4j.hato.Disconnection;
 import org.mqtt4j.hato.EnhancedAuthentication;
 import org.mqtt4j.hato.EnhancedAuthentication.Exchange;
 import org.mqtt4j.hato.EnhancedAuthentication.Input;
@@ -34,6 +38,7 @@ import org.mqtt4j.hato.broker.EnhancedAuthenticator.InitialStep;
 import org.mqtt4j.hato.broker.EnhancedAuthenticator.Reauthentication;
 import org.mqtt4j.hato.broker.EnhancedAuthenticator.RenewalStep;
 import org.mqtt4j.hato.broker.MqttBroker;
+import org.mqtt4j.hato.internal.inproc.InprocBrokers;
 import org.mqtt4j.hato.internal.protocol.Packet;
 
 import static java.nio.charset.StandardCharsets.UTF_8;
@@ -47,8 +52,8 @@ import static org.mqtt4j.hato.broker.internal.RawSession.connected;
 /// Hato's client and Hato's broker at the two ends of an enhanced authentication, each with its
 /// application's side of a method: the exchange of a method of several steps, a refusal of the
 /// broker's, and a client that does not accept the broker; and the same of a re-authentication
-/// of the established connection, with what becomes of the client's Will. Each runs over TCP
-/// and within one JVM.
+/// of the established connection, with what becomes of the client's Will and of the time until
+/// which the connection is valid. Each runs over TCP and within one JVM.
 class EnhancedAuthenticationRoundTripTest {
 
     // The Authentication Method of the tests, which stands for no real mechanism.
@@ -58,18 +63,23 @@ class EnhancedAuthenticationRoundTripTest {
     enum Way {
         TCP {
             @Override
-            URI to(MqttBroker broker) {
-                return URI.create("mqtt://localhost:" + broker.port());
+            URI to(int port, String name) {
+                return URI.create("mqtt://localhost:" + port);
             }
         },
         IN_PROCESS {
             @Override
-            URI to(MqttBroker broker) {
-                return broker.uri();
+            URI to(int port, String name) {
+                return InprocBrokers.uri(name);
             }
         };
 
-        abstract URI to(MqttBroker broker);
+        /// Where the broker with the name `name` that listens on `port` is.
+        abstract URI to(int port, String name);
+
+        URI to(MqttBroker broker) {
+            return to(broker.port(), broker.name());
+        }
     }
 
     @ParameterizedTest
@@ -416,6 +426,60 @@ class EnhancedAuthenticationRoundTripTest {
                     .isEqualTo(new Topic("left/marker"));
         } finally {
             release.countDown();
+        }
+    }
+
+    @ParameterizedTest
+    @EnumSource(Way.class)
+    void a_reauthentication_replaces_the_time_until_which_the_connection_is_valid(Way way)
+            throws Exception {
+        // Arrange: a broker with a clock of its own, whose application accepts the client until
+        // a time and renews its authentication until three times as far. The client has no
+        // keep-alive, so that nothing but those times ends its connection.
+        var timer = new BrokerDeadlineTest.ManualTimer();
+        Duration first = Duration.ofMinutes(10);
+        Reauthentication reauthentication = () -> _ -> RenewalStep.renewed()
+                .withValidUntil(Instant.now().plus(first.multipliedBy(3)));
+        EnhancedAuthenticator authenticator = _ -> _ -> InitialStep
+                .accept(Authenticator.Scope.all())
+                .withReauthentication(reauthentication)
+                .withValidUntil(Instant.now().plus(first));
+        var ended = new LinkedBlockingQueue<Disconnection>();
+        try (BrokerServer broker = BrokerServer.builder()
+                .enhancedAuthenticator(METHOD, authenticator)
+                .scheduler(timer)
+                .start(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0));
+                MqttClient sut = client(
+                        way.to(broker.port(), broker.name()),
+                        renewedBy(() -> Optional::empty)
+                )
+                        .keepAlive(Duration.ZERO)
+                        .connectionListener(ended::add)
+                        .build()) {
+            sut.connect().get(5, SECONDS);
+
+            // Act
+            sut.reauthenticate().get(5, SECONDS);
+
+            // Assert: the connection carries the client's messages beyond the first time, and
+            // the broker ends it at the time of the renewal.
+            timer.clock.advance(first.multipliedBy(2));
+            var received = new LinkedBlockingQueue<String>();
+            sut.subscribe(
+                    Subscribe.of(new TopicFilter("echo"), Qos.AT_LEAST_ONCE),
+                    delivery -> received.add(new String(delivery.message().payload(), UTF_8))
+            ).established().get(5, SECONDS);
+            sut.publish(message("echo", "after")).get(5, SECONDS);
+            assertThat(received.poll(5, SECONDS)).isEqualTo("after");
+            assertThat(ended).isEmpty();
+            timer.clock.advance(first);
+            Disconnection end = ended.poll(5, SECONDS);
+            assertThat(end).isNotNull();
+            assertThat(end.cause()).get().isInstanceOfSatisfying(
+                    MqttBrokerDisconnectException.class,
+                    told -> assertThat(told.reasonCode())
+                            .isEqualTo(ReasonCode.MAXIMUM_CONNECT_TIME)
+            );
         }
     }
 

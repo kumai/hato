@@ -2,12 +2,12 @@ package org.mqtt4j.hato.broker.internal;
 
 import java.io.ByteArrayOutputStream;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.concurrent.BlockingQueue;
-import java.util.concurrent.Callable;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
@@ -15,6 +15,7 @@ import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Function;
 import java.util.logging.Handler;
 import java.util.logging.Level;
 import java.util.logging.LogRecord;
@@ -1103,13 +1104,14 @@ class BrokerReauthenticationTest {
     @MethodSource("results")
     void the_result_of_a_step_is_dropped_once_the_client_s_disconnect_has_arrived(
             String name,
-            Callable<RenewalStep> result
+            Function<BrokerDeadlineTest.ManualTimer, RenewalStep> result
     ) throws Exception {
         // Arrange: a broker with a clock of its own and one thread for the steps, a client
         // that takes packets of 80 bytes and has a Will, and a subscriber to that Will. The only
         // step of the client holds the thread until the test lets it go, and then ends as
         // `result` does, which may be with more authentication data than the client takes,
-        // so that an AUTH with it would end the connection too. The session of
+        // so that an AUTH with it would end the connection too, or with a time for which the
+        // broker's timer fails. The session of
         // the client stops before each of the client's two PINGREQs until the test lets it go
         // on: before the first, so that the result of the step waits behind it in the
         // session's order, ahead of what the client sends next, and before the second, so that
@@ -1132,7 +1134,7 @@ class BrokerReauthenticationTest {
             }
             running.countDown();
             release.await();
-            return result.call();
+            return result.apply(timer);
         });
         var will = new Packet.Will(new Topic("gone"), bytes("robot"), AT_MOST_ONCE, false, EMPTY);
         try (BrokerServer broker = brokerWith(sut)
@@ -1196,20 +1198,43 @@ class BrokerReauthenticationTest {
         return Stream.of(
                 Arguments.of(
                         "a challenge, and the time for its answer",
-                        (Callable<RenewalStep>) RenewalStep::challenge
+                        (Function<BrokerDeadlineTest.ManualTimer, RenewalStep>)
+                                _ -> RenewalStep.challenge()
                 ),
                 Arguments.of(
                         "a challenge that the client does not take",
-                        (Callable<RenewalStep>) () -> RenewalStep.challenge(new byte[200])
+                        (Function<BrokerDeadlineTest.ManualTimer, RenewalStep>)
+                                _ -> RenewalStep.challenge(new byte[200])
                 ),
                 Arguments.of(
                         "a renewal that the client does not take",
-                        (Callable<RenewalStep>) () -> RenewalStep.renewed().withData(new byte[200])
+                        (Function<BrokerDeadlineTest.ManualTimer, RenewalStep>)
+                                _ -> RenewalStep.renewed().withData(new byte[200])
                 ),
-                Arguments.of("a refusal", (Callable<RenewalStep>) RenewalStep::refuse),
-                Arguments.of("a failure", (Callable<RenewalStep>) () -> {
-                    throw new IllegalStateException("the accounts are out of reach");
-                })
+                Arguments.of(
+                        "a renewal until a time that has passed",
+                        (Function<BrokerDeadlineTest.ManualTimer, RenewalStep>)
+                                _ -> RenewalStep.renewed().withValidUntil(Instant.MIN)
+                ),
+                Arguments.of(
+                        "a renewal until a time whose timer cannot start",
+                        (Function<BrokerDeadlineTest.ManualTimer, RenewalStep>) timer -> {
+                            timer.failNextSchedule.set(true);
+                            return RenewalStep.renewed()
+                                    .withValidUntil(Instant.now().plus(Duration.ofMinutes(10)));
+                        }
+                ),
+                Arguments.of(
+                        "a refusal",
+                        (Function<BrokerDeadlineTest.ManualTimer, RenewalStep>)
+                                _ -> RenewalStep.refuse()
+                ),
+                Arguments.of(
+                        "a failure",
+                        (Function<BrokerDeadlineTest.ManualTimer, RenewalStep>) _ -> {
+                            throw new IllegalStateException("the accounts are out of reach");
+                        }
+                )
         );
     }
 
@@ -1350,6 +1375,95 @@ class BrokerReauthenticationTest {
             // Assert: the connection does not go on without the limit of its wait.
             client.expectClosed();
             assertThat(heardEnd()).isEqualTo(DisconnectReason.BROKER_ERROR);
+        }
+    }
+
+    @Test
+    void a_clock_that_fails_does_not_end_a_client_that_leaves_meanwhile() throws Exception {
+        // Arrange: a broker whose clock fails for the thread that the test names, with a
+        // failure whose report waits until the test lets it go on: the thread stops there,
+        // between the failure and the end of the connection for it. The client, which has a
+        // Will, has answered one challenge and has a second one, and its session stops before
+        // a PINGREQ until the test lets it go on. The publication behind the DISCONNECT tells
+        // when the selector is done with the DISCONNECT.
+        var timer = new BrokerDeadlineTest.ManualTimer();
+        var failing = new AtomicReference<@Nullable Thread>();
+        var reported = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        var failure = new IllegalStateException() {
+            @Override
+            public String getMessage() {
+                reported.countDown();
+                awaitUninterruptibly(release);
+                return "Injected clock failure";
+            }
+        };
+        var clock = new Timer() {
+            @Override
+            public long nanoTime() {
+                if (Thread.currentThread() == failing.get()) {
+                    throw failure;
+                }
+                return timer.nanoTime();
+            }
+
+            @Override
+            public Cancellable schedule(Duration delay, Runnable task) {
+                return timer.schedule(delay, task);
+            }
+        };
+        var atRequest = new CountDownLatch(1);
+        var pastRequest = new CountDownLatch(1);
+        var taken = new LinkedBlockingQueue<Packet>();
+        EnhancedAuthenticator sut = renewing((_, _, _) -> RenewalStep.challenge());
+        var will = new Packet.Will(new Topic("gone"), bytes("robot"), AT_MOST_ONCE, false, EMPTY);
+        try (BrokerServer broker = brokerWith(sut)
+                .scheduler(clock)
+                .authenticationTimeout(ANSWER_TIME)
+                .listener(listener)
+                .beforeProcess(packet -> {
+                    if (packet instanceof Packet.Publish) {
+                        taken.add(packet);
+                    }
+                })
+                .beforeHandle(packet -> {
+                    if (packet instanceof Packet.PingReq) {
+                        atRequest.countDown();
+                        awaitUninterruptibly(pastRequest);
+                    }
+                })
+                .start(loopback());
+                RawSession watcher = authenticated(broker.port(), "watcher");
+                RawSession client = accepted(
+                        broker.port(),
+                        connect("robot", true, 0, will, null)
+                )) {
+            watcher.subscribe("gone", AT_MOST_ONCE);
+            client.send(auth(ReasonCode.RE_AUTHENTICATE, null));
+            client.expect(Packet.Auth.class);
+            Thread late = Thread.ofPlatform().unstarted(timer.actions.getLast());
+            client.send(auth(ReasonCode.CONTINUE_AUTHENTICATION, null));
+            client.expect(Packet.Auth.class);
+            client.send(new Packet.PingReq());
+            assertThat(atRequest.await(5, SECONDS)).isTrue();
+            // Act: the timer of the first challenge comes during the wait for the second
+            // answer, as one does that was on its way when the first answer arrived, and
+            // cannot read the clock. The client leaves before the connection ends for that.
+            failing.set(late);
+            late.start();
+            assertThat(reported.await(5, SECONDS)).isTrue();
+            client.send(new Packet.Disconnect(ReasonCode.SUCCESS, EMPTY));
+            client.send(publication("marker", "1", AT_MOST_ONCE, 0));
+            assertThat(taken.poll(5, SECONDS)).isNotNull();
+            release.countDown();
+            late.join();
+            pastRequest.countDown();
+            // Assert: the connection ends for the client's DISCONNECT, which discards the Will.
+            assertThat(heardEnd()).isEqualTo(DisconnectReason.CLIENT_DISCONNECT);
+            watcher.ping();
+        } finally {
+            release.countDown();
+            pastRequest.countDown();
         }
     }
 
@@ -1919,7 +2033,7 @@ class BrokerReauthenticationTest {
     }
 
     // A client that the broker on `port` has accepted for `request`, at its first step.
-    private static RawSession accepted(int port, Packet.Connect request) throws Exception {
+    static RawSession accepted(int port, Packet.Connect request) throws Exception {
         RawSession session = RawSession.open(port, MqttVersion.V5);
         try {
             session.send(request);
@@ -1939,7 +2053,7 @@ class BrokerReauthenticationTest {
         return requireNonNull(reason);
     }
 
-    private static void awaitUninterruptibly(CountDownLatch latch) {
+    static void awaitUninterruptibly(CountDownLatch latch) {
         boolean interrupted = false;
         while (true) {
             try {
