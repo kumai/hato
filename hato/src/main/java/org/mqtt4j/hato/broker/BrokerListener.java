@@ -29,8 +29,9 @@ import org.mqtt4j.hato.Topic;
 public interface BrokerListener {
 
     /// Called when the broker has accepted a client, after its [Authenticator] or
-    /// [EnhancedAuthenticator], if any, has accepted it, once the broker has queued its CONNACK.
-    /// A connection that the broker refuses is not reported.
+    /// [EnhancedAuthenticator], if any, has accepted it. The call tells of the broker's
+    /// acceptance, not that the client has received its CONNACK. A connection that the broker
+    /// refuses is not reported.
     ///
     /// @param connection
     ///   the client's connection, which the notification of its end carries again
