@@ -27,3 +27,9 @@ from your IDE.
   renews the key and certificate of the broker's TLS listener while the broker runs, through a
   key manager of the application's own: new connections get the renewed certificate, and the
   connections already open go on. It creates its keys with the JDK's `keytool`.
+- [AuthenticateWithSasl](src/main/java/org/mqtt4j/hato/examples/AuthenticateWithSasl.java)
+  authenticates a client with a SASL mechanism through the enhanced authentication of MQTT 5.0:
+  the broker wraps the JDK's `SaslServer`, and the client its `SaslClient`. The client
+  connects, and then authenticates again on its connection. The example takes the name of the
+  mechanism as its argument, and shows how to wrap one, not which one to choose: its task
+  gives it DIGEST-MD5, an obsolete mechanism, because the JDK has both ends of that one.
