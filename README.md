@@ -1424,13 +1424,14 @@ MqttBroker broker = MqttBroker.builder()
   renews the broker's certificate with such a key manager while its clients stay connected.
 - `sslParameters(...)` adjusts the TLS parameters. With `setNeedClientAuth(true)`, a client
   needs a certificate that the context trusts; with `setWantClientAuth(true)`, it may connect
-  without one. The authenticator sees the certificates in `request.clientCertificates()`.
+  without one. An authenticator or an enhanced authenticator sees the certificates in
+  `request.clientCertificates()`.
 - Give the context the trust that you mean for client certificates: one initialized without
   trust managers, as `SSLContext.getDefault()` is, accepts a certificate from any certificate
   authority that the JDK trusts.
 - TLS authenticates the broker, and the clients only through the certificates that your
-  authenticator checks. So a TLS listener beyond the loopback address needs an authenticator or
-  `allowAnonymous()`, as a plain one does.
+  authenticators check. So a TLS listener beyond the loopback address needs an authenticator,
+  an enhanced authenticator, or `allowAnonymous()`, as a plain one does.
 - Nothing checks a client's certificate again while its connection lasts. To end the
   connections whose certificates expire or are revoked meanwhile, use `disconnect(connection)`.
 - A trust manager that waits, as for a revocation check over the network, holds up the

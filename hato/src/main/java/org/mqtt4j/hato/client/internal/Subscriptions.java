@@ -682,9 +682,10 @@ final class Subscriptions {
 
     /// Whether `packet` is larger than the largest packet that the broker announced for the
     /// connection; MQTT 3.1.1 brokers announce none. Only the packets whose size the application
-    /// decides are compared with the limit: PUBLISH in [Publications], and SUBSCRIBE and
-    /// UNSUBSCRIBE here. The others take a few bytes, and the client could not refuse them;
-    /// only a hand-off, which can close its connection instead, compares its DISCONNECT.
+    /// decides are compared with the limit: PUBLISH in [Publications], SUBSCRIBE and UNSUBSCRIBE
+    /// here, and the AUTH of a re-authentication in [SessionCore]. The others take a few bytes,
+    /// and the client could not refuse them; only a hand-off, which can close its connection
+    /// instead, compares its DISCONNECT.
     private boolean exceedsLimit(Packet packet) {
         int limit = core.limits().maximumPacketSize();
         return limit < ConnectionEstablishment.LARGEST_PACKET_SIZE

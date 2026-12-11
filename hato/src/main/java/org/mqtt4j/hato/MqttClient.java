@@ -13,10 +13,11 @@ import org.mqtt4j.hato.internal.concurrent.ClassPreload;
 ///
 /// Operations report failure through their returned futures. Admission can fail immediately
 /// with [MqttCapacityException], or with [IllegalStateException] after the client is closed.
-/// One [#connect()] call and one [#disconnect()] call are admitted even while publications fill
-/// the operation capacity; further concurrent calls share that capacity. A publication too
-/// large for the client to send fails with [MqttPublicationRefusedException] without being sent,
-/// whatever maximum incoming packet size is configured.
+/// One [#connect()] call, one [#disconnect()] call, and one [#reauthenticate()] call are admitted
+/// even while publications fill the operation capacity; further concurrent calls share that
+/// capacity. A publication too large for the client to send fails with
+/// [MqttPublicationRefusedException] without being sent, whatever maximum incoming packet size
+/// is configured.
 /// Cancelling or completing a returned future does not cancel the underlying operation.
 /// Subscription registration returns its handle immediately, including while disconnected;
 /// [Subscription#established()] observes acceptance. See [MqttSubscriber] for synchronous
@@ -232,11 +233,13 @@ public interface MqttClient extends MqttPublisher, MqttSubscriber, AutoCloseable
     /// none later: every subscription has terminated, as [Subscription#terminated()] observes, so
     /// no handler runs; the [ConnectionListener] has returned from every notification it receives,
     /// including the last one that closing produces, while notifications dropped because it fell
-    /// behind never arrive; a credentials supplier call, which closing interrupts, has returned;
-    /// every transport has finished closing; and the synchronous continuations of the futures that
-    /// the client completes have returned, except those of this method. Afterwards the client calls
-    /// no handler, executor chosen with [DeliveryOptions], listener, supplier, [TimerScheduler],
-    /// [Transport], or continuation, and a reconnection timer that fires late does nothing.
+    /// behind never arrive; a call of the credentials supplier or of the
+    /// [EnhancedAuthentication], which closing interrupts, has returned; every transport has
+    /// finished closing; and the synchronous continuations of the futures that the client
+    /// completes have returned, except those of this method. Afterwards the client calls no
+    /// handler, executor chosen with [DeliveryOptions], listener, supplier,
+    /// [EnhancedAuthentication], [TimerScheduler], [Transport], or continuation, and a
+    /// reconnection timer that fires late does nothing.
     /// Before the future completes, the client gives the logging backend a moment to take what it
     /// has logged, as [#close()] does.
     ///

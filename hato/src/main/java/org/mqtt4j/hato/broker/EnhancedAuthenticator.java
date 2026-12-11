@@ -34,14 +34,16 @@ import static java.util.Objects.requireNonNull;
 /// before has returned, though not always on the same thread, so an exchange keeps its state
 /// without synchronization. The exchanges of different connections run at the same time, so
 /// several threads call the authenticator itself at once. A call may take its time, as for a
-/// database lookup.
+/// database lookup. At most a bounded number of calls run at once, and a call that comes while
+/// as many run as the broker allows waits for one of them to return.
 ///
 /// [MqttBrokerBuilder#authenticationTimeout(java.time.Duration)] limits the whole authentication
 /// of a CONNECT, from the CONNECT to the step that accepts or refuses the client: the time that
-/// the calls take and the time that the client takes to answer count alike, and an AUTH packet
-/// from the client does not extend it. A client whose authentication takes longer is refused
-/// with Server unavailable, and a step that comes after that is ignored. The broker does not
-/// count the steps of an exchange.
+/// the calls take, the time that they wait for their turn, and the time that the client takes
+/// to answer count alike, and an AUTH packet from the client does not extend it. A client whose
+/// authentication takes longer is refused with Server unavailable, without the call that still
+/// waited then, and a step that comes after that is ignored. The broker does not count the steps
+/// of an exchange.
 ///
 /// A client is refused with Server unavailable as well when a call throws or returns null. The
 /// broker takes an exception for a failure of the application, not for a refusal of the client:
@@ -49,6 +51,9 @@ import static java.util.Objects.requireNonNull;
 /// [InitialStep#refuseBadCredentials()]. Authentication data for the client has at most 65535
 /// bytes, the most that a packet carries: the methods that give a step its data throw
 /// [IllegalArgumentException] for more, which is such a failure when it leaves a call.
+///
+/// The broker keeps the authentication data out of its logs. [MqttBroker#close()] interrupts the
+/// calls that are running, and [MqttBroker#terminated()] completes only once they have returned.
 ///
 /// ## Re-authentication
 ///
@@ -71,8 +76,10 @@ import static java.util.Objects.requireNonNull;
 /// While a client authenticates again, the timeout limits only how long the client takes to
 /// answer each challenge; a client that takes longer loses its connection with DISCONNECT
 /// Unspecified error. The broker limits neither the time that the calls take nor the steps of an
-/// exchange, so it is the method that limits how many steps a re-authentication takes. When a
-/// call throws or returns null, the connection ends with DISCONNECT Unspecified error.
+/// exchange, so it is the method that limits how many steps a re-authentication takes, and the
+/// application that limits how long its calls take: calls that do not return make the
+/// re-authentications of other connections wait for their turn. When a call throws or returns
+/// null, the connection ends with DISCONNECT Unspecified error.
 ///
 /// ## Validity
 ///

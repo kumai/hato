@@ -121,8 +121,9 @@ public interface BrokerListener {
         }
 
         /// The certificate chain that the client presented in its TLS handshake, the client's own
-        /// certificate first: the chain that the [Authenticator], if the broker has one, received
-        /// in [Authenticator.Request#clientCertificates()]. Nothing checks the chain again while
+        /// certificate first: the chain that the [Authenticator] or the [EnhancedAuthenticator]
+        /// that decided on the client, if one did, received in
+        /// [Authenticator.Request#clientCertificates()]. Nothing checks the chain again while
         /// the connection lasts, so an application that ends the connections whose certificates
         /// expire or are revoked meanwhile does so with
         /// [MqttBroker#disconnect(BrokerListener.Connection)], which leaves a later connection of
@@ -156,11 +157,13 @@ public interface BrokerListener {
         APPLICATION,
 
         /// The client broke the protocol, or a limit that the broker set for it, such as the
-        /// largest packet that the broker takes, or made a request whose answer its own Maximum
-        /// Packet Size does not take.
+        /// largest packet that the broker takes or the time to answer as it authenticates again,
+        /// or made a request whose answer its own Maximum Packet Size does not take.
         PROTOCOL_ERROR,
 
-        /// The broker failed to handle the connection, and ended it alone.
+        /// The broker failed to handle the connection, and ended it alone. So it is when the
+        /// application's [EnhancedAuthenticator] fails as the client authenticates again, by a
+        /// call that throws or returns null.
         BROKER_ERROR,
 
         /// The client asked to authenticate again, and the application's

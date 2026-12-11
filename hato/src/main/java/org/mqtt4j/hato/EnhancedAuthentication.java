@@ -19,7 +19,10 @@ import java.util.Optional;
 /// before has returned, so an exchange keeps its state without synchronization. The calls run on
 /// a thread of their own and may block, as for a request to another service. A call should
 /// respond to interruption: the client interrupts the one that runs when its attempt ends or the
-/// client closes.
+/// client closes. A call that ignores the interruption delays the calls of a later attempt, and
+/// the evaluation of the credentials supplier for it, until it returns. Closing the client does
+/// not wait for it, but [MqttClient#terminated()] completes only after it returns, so such a
+/// call should bound its own wait.
 ///
 /// The [connection timeout][MqttClientBuilder#connectionTimeout(java.time.Duration)] is the
 /// deadline for establishing the connection of an attempt, with the calls and the broker's
@@ -27,8 +30,8 @@ import java.util.Optional;
 ///
 /// The connection is established when [Exchange#accepted(Input)] returns, and not before:
 /// [MqttClient#connect()] completes then, and the client sends nothing until then, so the call
-/// should return quickly. When it throws, the client closes the connection with a DISCONNECT
-/// that has the broker publish no Will, and the attempt fails.
+/// should return quickly. When it throws, the client closes the connection, with a DISCONNECT
+/// that has the broker publish no Will where it can still send one, and the attempt fails.
 ///
 /// [MqttClient#disconnect()] does not stop an attempt, so the client may call the exchange
 /// after it too.

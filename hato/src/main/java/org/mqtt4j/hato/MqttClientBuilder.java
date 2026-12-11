@@ -371,7 +371,8 @@ public final class MqttClientBuilder {
     /// [ReasonCode#BAD_AUTHENTICATION_METHOD], the client does not reconnect; when it refuses
     /// with [ReasonCode#NOT_AUTHORIZED], the client reconnects and evaluates the supplier again.
     /// A broker that still sends an AUTH packet, or an Authentication Method in CONNACK, breaks
-    /// the protocol: the attempt or the connection ends with [MqttProtocolException].
+    /// the protocol: the attempt fails with [MqttConnectException], or the established
+    /// connection ends, with [MqttProtocolException] as the cause.
     ///
     /// @param value
     ///   the credentials supplier

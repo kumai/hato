@@ -72,7 +72,7 @@ public final class BrokerStats {
     }
 
     /// {@return a lifetime count of the publications that the broker refused because their
-    /// topics are outside the scope that the [Authenticator] gave their clients}
+    /// topics are outside the [Authenticator.Scope] of their clients}
     public long refusedPublications() {
         return counts.refusedPublications();
     }
