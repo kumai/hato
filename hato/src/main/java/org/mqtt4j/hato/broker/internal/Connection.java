@@ -1278,6 +1278,19 @@ final class Connection {
         return true;
     }
 
+    // Whether the room for responses takes the CONNACK of `size` bytes that would accept the
+    // client now. The AUTHs of the client's first authentication that it has yet to read can
+    // fill the room, and a connection without room for its CONNACK ends as one without room for
+    // another AUTH does. No other response joins the queue of a connection before its CONNACK,
+    // so the CONNACK finds the room that this check found. Any thread.
+    synchronized boolean hasRoomForConnAck(int size) {
+        if (outgoing.checkCapacity(size, true) != SendQueue.OfferResult.FULL) {
+            return true;
+        }
+        terminate("no room for CONNACK", null);
+        return false;
+    }
+
     private synchronized boolean answering() {
         return answering;
     }

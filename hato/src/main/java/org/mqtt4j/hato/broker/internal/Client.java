@@ -492,9 +492,10 @@ final class Client {
     // of its authenticator, or with a step of the client's first authentication, whose
     // `authentication` the CONNACK then carries: the method, and the authentication data of the
     // step if it has some. A CONNACK that has grown with it beyond the client's Maximum Packet
-    // Size refuses the client, and so does a Will outside the scope; the session of the
-    // identifier is untouched then. `again` is what authenticates the client again on the
-    // connection, null for one that an authenticator decided on.
+    // Size refuses the client, and so does a Will outside the scope; a CONNACK for which the
+    // connection has no room ends the connection. The session of the identifier is untouched
+    // then. `again` is what authenticates the client again on the connection, null for one that
+    // an authenticator decided on.
     void accept(
             Authenticator.Scope granted,
             List<Property> authentication,
@@ -527,10 +528,13 @@ final class Client {
         admit(request, id, offered, expiry, authentication, done);
     }
 
-    // Whether the client's Maximum Packet Size takes the CONNACK that would accept the client
-    // `id`, which tells it `authentication` of its enhanced authentication. The CONNACK carries
-    // the capabilities that the connection keeps to, of which none can be left out. A client
-    // that cannot take it is refused here [MQTT-3.1.2-24]; the refusal goes out only if it fits.
+    // Whether the client `id` can take the CONNACK that would accept it, which tells it
+    // `authentication` of its enhanced authentication. The CONNACK carries the capabilities
+    // that the connection keeps to, of which none can be left out. A client whose Maximum
+    // Packet Size does not take it is refused here [MQTT-3.1.2-24]; the refusal goes out only
+    // if it fits. After an authentication in steps, the AUTHs that the client has yet to read
+    // may leave the CONNACK no room among the responses; the connection then ends here, without
+    // CONNACK.
     private boolean takesConnAck(
             Packet.Connect request,
             String id,
@@ -538,7 +542,10 @@ final class Client {
             long expiry,
             List<Property> authentication
     ) {
-        if (request.version() != MqttVersion.V5 || sendLimit >= Connection.MAX_PACKET_SIZE) {
+        // Only a client of an enhanced authentication can have AUTHs ahead of its CONNACK.
+        boolean enhanced = !authentication.isEmpty();
+        if (request.version() != MqttVersion.V5
+                || (sendLimit >= Connection.MAX_PACKET_SIZE && !enhanced)) {
             return true;
         }
         int size = sizeOf(new Packet.ConnAck(
@@ -546,15 +553,15 @@ final class Client {
                 ReasonCode.SUCCESS,
                 acceptanceV5(request, id, offered, expiry, authentication)
         ));
-        if (size <= sendLimit) {
-            return true;
+        if (size > sendLimit) {
+            connection.refuse(
+                    ReasonCode.IMPLEMENTATION_SPECIFIC_ERROR,
+                    "client '" + request.clientId() + "', whose Maximum Packet Size of "
+                            + sendLimit + " bytes takes no CONNACK of " + size
+            );
+            return false;
         }
-        connection.refuse(
-                ReasonCode.IMPLEMENTATION_SPECIFIC_ERROR,
-                "client '" + request.clientId() + "', whose Maximum Packet Size of "
-                        + sendLimit + " bytes takes no CONNACK of " + size
-        );
-        return false;
+        return !enhanced || connection.hasRoomForConnAck(size);
     }
 
     // Has the actor of the client `id` accept the connection, once the CONNECT has passed every

@@ -405,6 +405,43 @@ class BrokerInitialAuthenticationTest {
     }
 
     @Test
+    void a_client_whose_unread_challenges_leave_no_room_for_its_connack_takes_nothing_over()
+            throws Exception {
+        // Arrange: a client that has connected, and a method that accepts another connection
+        // of its identifier only after 256 challenges. A connection in the broker's JVM holds
+        // 128 packets that its client has yet to read, and the broker's room for responses
+        // holds 128 more, so the challenges fill both.
+        EnhancedAuthenticator sut = scripted((_, number, data) -> (data != null || number > 256)
+                ? InitialStep.accept(Authenticator.Scope.all())
+                : InitialStep.challenge());
+        try (BrokerServer broker = brokerWith(sut).start(loopback());
+                RawSession earlier = RawSession.open(broker.port(), MqttVersion.V5)) {
+            earlier.send(connect("same", bytes("known")));
+            earlier.expect(Packet.ConnAck.class);
+            var later = new InprocLink();
+            requireNonNull(InprocBrokers.find(broker.name())).connect(later);
+            assertThat(later.awaitAnswer(SECONDS.toNanos(5))).isTrue();
+            // Act: the other connection answers every challenge and reads none.
+            pass(later, connect("same", null));
+            for (int answer = 1; answer <= 256; answer++) {
+                pass(later, auth(ReasonCode.CONTINUE_AUTHENTICATION, null));
+            }
+            // Assert: the broker ends that connection without CONNACK, and the connection that
+            // has the session goes on.
+            await().atMost(WAIT).until(later::brokerEnded);
+            var passed = new ArrayList<Packet>();
+            for (InprocLink.Item next = later.receive(); next != null; next = later.receive()) {
+                passed.add(next.packet());
+            }
+            assertThat(passed).isNotEmpty().allSatisfy(
+                    packet -> assertThat(packet).isInstanceOf(Packet.Auth.class)
+            );
+            earlier.ping();
+            later.endClient();
+        }
+    }
+
+    @Test
     void a_refusing_step_refuses_the_client_where_anonymous_clients_are_allowed()
             throws Exception {
         // Arrange
@@ -1432,6 +1469,15 @@ class BrokerInitialAuthenticationTest {
     // `packet` as a client in the broker's JVM passes it, with the size that it has on the wire.
     static InprocLink.Item item(Packet packet) {
         return new InprocLink.Item(packet, PacketCodec.of(MqttVersion.V5).size(packet));
+    }
+
+    // Passes `packet` to the broker over `link`, as a client in the broker's JVM that waits for
+    // room in the link.
+    private static void pass(InprocLink link, Packet packet) {
+        InprocLink.Item item = item(packet);
+        while (!link.send(item) && !link.brokerEnded()) {
+            link.awaitRoom(item.size());
+        }
     }
 
     // The next packet that the broker passes over `link`.
