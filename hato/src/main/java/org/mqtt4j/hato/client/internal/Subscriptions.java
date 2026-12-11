@@ -341,6 +341,19 @@ final class Subscriptions {
         return local != null && local.removal == null ? local.route : List.of();
     }
 
+    /// Takes no registration for one that the broker holds any longer: a CONNACK without Session
+    /// Present started a session of the broker's, which has none of the client's subscriptions.
+    /// The connection of that CONNACK settles the registry once it is established. A connection
+    /// that never is may leave that session with the broker, and a later one that continues it
+    /// then subscribes every registration again, as after [#restore(List, int)]. The CONNACK
+    /// says nothing else of the registrations here, since the client may not have accepted the
+    /// broker that sent it.
+    void sessionStarted() {
+        for (LocalSubscription local : registry.values()) {
+            local.established = false;
+        }
+    }
+
     /// Reconciles the registry with the broker after a successful CONNACK and before the core
     /// announces the connection, so connect() and onConnected already find continued
     /// subscriptions established on it.
@@ -669,8 +682,10 @@ final class Subscriptions {
 
     /// Whether `packet` is larger than the largest packet that the broker announced for the
     /// connection; MQTT 3.1.1 brokers announce none. Only the packets whose size the application
-    /// decides are compared with the limit: PUBLISH in [Publications], and SUBSCRIBE and
-    /// UNSUBSCRIBE here. The others take a few bytes, and the client could not refuse them.
+    /// decides are compared with the limit: PUBLISH in [Publications], SUBSCRIBE and UNSUBSCRIBE
+    /// here, and the AUTH of a re-authentication in [SessionCore]. The others take a few bytes,
+    /// and the client could not refuse them; only a hand-off, which can close its connection
+    /// instead, compares its DISCONNECT.
     private boolean exceedsLimit(Packet packet) {
         int limit = core.limits().maximumPacketSize();
         return limit < ConnectionEstablishment.LARGEST_PACKET_SIZE

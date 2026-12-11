@@ -11,6 +11,7 @@ import java.util.List;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.BooleanSupplier;
 
 import org.jspecify.annotations.Nullable;
 
@@ -93,9 +94,16 @@ final class Connection {
 
     private boolean connected;
 
-    // The identifier of the client whose CONNECT waits for the application's authenticator,
-    // while it waits; the connection's deadline is then the decision's. Guarded by this.
+    // The identifier of the client whose CONNECT waits for the application to accept or refuse
+    // it, while it waits: for the decision of the authenticator, or through the steps of its
+    // first authentication with an enhanced authenticator. The connection's deadline is then
+    // that of the wait, which counts from the CONNECT. Guarded by this.
     private @Nullable String authenticating;
+
+    // Whether the connection waits for the client's answer to an AUTH of its first
+    // authentication, from the AUTH until the answer has come: the one packet that it reads
+    // between the CONNECT and its acceptance. Guarded by this.
+    private boolean answering;
 
     // Whether the connection counts among those that wait for the broker to accept a CONNECT on
     // them, as every connection does from its registration.
@@ -624,16 +632,21 @@ final class Connection {
         }
     }
 
-    // Returns true while a CONNECT or one complete packet waits for its actor or response room.
+    // Returns true while a CONNECT or one complete packet waits for its actor or response room,
+    // or an answer of a first authentication for the step that it goes to.
     private boolean consume() {
         while (true) {
+            // Before the broker has accepted the client, a packet after the CONNECT is the
+            // client's answer to an AUTH of its first authentication. An accepted connection
+            // waits for none, and does not ask under its monitor for each packet.
+            boolean answer = !connected && answering();
             Wire.Arrival arrival;
             try {
-                arrival = wire.next(connected, version);
+                arrival = wire.next(connected || answer, version);
             } catch (UnsupportedProtocolVersionException failure) {
-                // A CONNECT after the one accepted breaks the protocol whatever its version
-                // [MQTT-3.1.0-2], and the client has had its CONNACK.
-                if (connected) {
+                // A CONNECT after the first breaks the protocol whatever its version
+                // [MQTT-3.1.0-2], and the client has had its CONNACK or gets it for this.
+                if (connected || answer) {
                     throw new PacketDecodeException(
                             ReasonCode.PROTOCOL_ERROR,
                             "A second CONNECT",
@@ -651,8 +664,20 @@ final class Connection {
                 return false;
             }
             PacketChecks.check(arrival.packet());
-            long receivedAt = received();
+            if (answer) {
+                // The answer does not count as received: the deadline of the authentication
+                // counts on from the CONNECT, and an answer after it has no step. The connection
+                // reads no more until the step that the answer goes to has had its result.
+                if (!answeredInTime()) {
+                    return true;
+                }
+                settings.beforeProcess().accept(arrival.packet());
+                connecting = true;
+                client.answered(arrival.packet());
+                return true;
+            }
             if (!connected) {
+                received();
                 var request = (Packet.Connect) arrival.packet();
                 // The client's Maximum Packet Size holds from the moment that the CONNECT counts as
                 // received, for a shutdown that refuses the client before the CONNECT is checked.
@@ -680,6 +705,7 @@ final class Connection {
                 });
                 return true;
             }
+            long receivedAt = received(arrival.packet());
             pending = arrival.packet();
             if (pending instanceof Packet.Publish publish) {
                 traffic.received(publish.qos());
@@ -787,10 +813,13 @@ final class Connection {
         return switch (packet) {
             case Packet.Publish publish -> publish.qos() != Qos.AT_MOST_ONCE;
             case Packet.AliasPublish publish -> publish.qos() != Qos.AT_MOST_ONCE;
+            // An AUTH on an accepted connection belongs to a re-authentication, each of whose
+            // steps answers it with an AUTH.
             case Packet.Subscribe _,
                  Packet.Unsubscribe _,
                  Packet.PubRel _,
-                 Packet.PingReq _ -> true;
+                 Packet.PingReq _,
+                 Packet.Auth _ -> true;
             case Packet.Connect _,
                  Packet.ConnAck _,
                  Packet.PubAck _,
@@ -799,8 +828,7 @@ final class Connection {
                  Packet.SubAck _,
                  Packet.UnsubAck _,
                  Packet.PingResp _,
-                 Packet.Disconnect _,
-                 Packet.Auth _ -> false;
+                 Packet.Disconnect _ -> false;
         };
     }
 
@@ -823,15 +851,31 @@ final class Connection {
     // that a test released, and ends the connection when the quota is full. Called on the
     // session's actor, which holds no monitor, so that closing can take the session's inbox.
     void respond(Packet packet) {
+        respond(packet, () -> true);
+    }
+
+    // Queues `packet` as above if `due` says so, and drops it otherwise. `due` runs under the
+    // connection's monitor right before the packet is queued, unless the connection drops the
+    // response for its last packet or its failed write, so that what it finds and what it
+    // changes hold from the hand-over on: no packet of the client's arrives in between. The
+    // packet may still find no room, or be more than the client takes, which ends the
+    // connection.
+    void respond(Packet packet, BooleanSupplier due) {
         boolean accepted;
         synchronized (this) {
             // A connection that ends with a last packet drops later responses, and so does one
             // whose write has failed.
-            if (lastPacket != null || outputFailed) {
+            if (lastPacket != null || outputFailed || !due.getAsBoolean()) {
                 return;
             }
             if (!released.isEmpty()) {
-                released.addLast(packet);
+                // The client's Maximum Packet Size counts as the packet joins the responses
+                // that wait, as it does for one that goes straight to the send queue (see
+                // enqueue), and not once the packet is the first of them. The end drops those
+                // that still wait, as any end of the connection does.
+                if (!refusedForSize(packet, wire.queued(packet, version))) {
+                    released.addLast(packet);
+                }
                 return;
             }
             accepted = enqueue(packet);
@@ -849,8 +893,8 @@ final class Connection {
     }
 
     // Sends released responses while the reserved quota has room; the writer calls this
-    // again each time it frees room. A connection that is ending drops them. Called under
-    // the connection monitor.
+    // again each time it frees room. A connection that is ending drops them. Called under the
+    // connection monitor.
     private void sendReleased() {
         Packet next;
         while ((next = released.peekFirst()) != null) {
@@ -887,14 +931,7 @@ final class Connection {
             return false;
         }
         Outbound queued = wire.queued(packet, version);
-        if (queued.size() > client.sendLimit) {
-            closeAfter(
-                    new Packet.Disconnect(ReasonCode.PACKET_TOO_LARGE, Properties.EMPTY),
-                    "a " + packet.getClass().getSimpleName() + " of " + queued.size()
-                            + " bytes that the client's Maximum Packet Size of "
-                            + client.sendLimit + " bytes does not take",
-                    DisconnectReason.PROTOCOL_ERROR
-            );
+        if (refusedForSize(packet, queued)) {
             return true;
         }
         boolean enqueueFailed = outgoing.offer(
@@ -907,6 +944,23 @@ final class Connection {
             return false;
         }
         wake();
+        return true;
+    }
+
+    // Ends the connection if the client's Maximum Packet Size does not take `packet`, which
+    // `queued` holds as the wire sends it, and returns whether it did. Called under the
+    // connection monitor.
+    private boolean refusedForSize(Packet packet, Outbound queued) {
+        if (queued.size() <= client.sendLimit) {
+            return false;
+        }
+        closeAfter(
+                new Packet.Disconnect(ReasonCode.PACKET_TOO_LARGE, Properties.EMPTY),
+                "a " + packet.getClass().getSimpleName() + " of " + queued.size()
+                        + " bytes that the client's Maximum Packet Size of "
+                        + client.sendLimit + " bytes does not take",
+                DisconnectReason.PROTOCOL_ERROR
+        );
         return true;
     }
 
@@ -1088,7 +1142,7 @@ final class Connection {
         if (ended || lastPacket != null) {
             return;
         }
-        client.letGoOfWaitingConnect();
+        client.letGoOfWaiting();
         // The connect timeout bounds the wait for a writer that a slow peer holds up.
         cancelTimer();
         try {
@@ -1110,8 +1164,19 @@ final class Connection {
         return lastReceived;
     }
 
-    // Has the connection wait for the authenticator's decision on the client `clientId`, which
-    // may take `timeout` nanoseconds from the CONNECT. Returns false if the connection has ended.
+    // Notes that `packet` has arrived on the accepted connection, and returns when. The client's
+    // re-authentication learns of the packet and of that time within the same hold of the
+    // monitor, so that no timer finds the packet arrived and its deadline still running.
+    private synchronized long received(Packet packet) {
+        long at = received();
+        client.arrived(packet, at);
+        return at;
+    }
+
+    // Has the connection wait for the application to decide on the client `clientId`, with the
+    // decision of the authenticator or with the step of the client's first authentication that
+    // accepts or refuses it, which may take `timeout` nanoseconds from the CONNECT. Returns false
+    // if the connection has ended.
     synchronized boolean awaitDecision(String clientId, long timeout) {
         if (ended || lastPacket != null) {
             return false;
@@ -1123,7 +1188,7 @@ final class Connection {
         return true;
     }
 
-    // Whether the connection still waits for the authenticator's decision in time: it has not
+    // Whether the connection still waits for the application's decision in time: it has not
     // ended, and the deadline has not passed. A false answer stays false.
     synchronized boolean awaitsDecision() {
         return authenticating != null
@@ -1132,33 +1197,113 @@ final class Connection {
                 && scheduler.nanoTime() - lastReceived < receiveTimeout;
     }
 
-    // Ends the wait for the authenticator's decision. Returns false if the decision came too
+    // Ends the wait for the application's decision. Returns false if the decision came too
     // late: the connection has ended, its deadline has refused the client already, or the
     // deadline has passed though its timer has not come yet, which refuses the client here.
-    // A decision in time has the client's keep-alive count from now, as the connection read
-    // nothing from the client while it waited.
+    // A decision in time has the client's keep-alive count from now: the connection read
+    // nothing from the client while it waited but the answers of a first authentication, which
+    // do not count as received.
     synchronized boolean decided() {
         String deciding = authenticating;
         authenticating = null;
-        if (deciding == null || ended || lastPacket != null) {
+        if (deciding == null || ended || lastPacket != null || refusedLate(deciding)) {
             return false;
         }
-        long now = scheduler.nanoTime();
-        if (now - lastReceived >= receiveTimeout) {
-            refuseUndecided(deciding);
-            return false;
-        }
-        lastReceived = now;
+        lastReceived = scheduler.nanoTime();
         return true;
     }
 
-    // Refuses the client `deciding`, whose authentication did not end by its deadline. Called
-    // under this.
+    // Refuses the client `deciding`, whose authentication the connection waits for, if its
+    // deadline has passed, and returns whether it has. The timer of the deadline may come late,
+    // and what the client gets must not depend on that: a decision, a challenge, and a packet of
+    // the client's each ask here before they count. Called under this.
+    private boolean refusedLate(String deciding) {
+        if (scheduler.nanoTime() - lastReceived < receiveTimeout) {
+            return false;
+        }
+        authenticating = null;
+        refuseUndecided(deciding);
+        return true;
+    }
+
+    // Refuses the client `deciding`, whose authentication did not end by its deadline, and notes
+    // what the connection waited for then. Called under this.
     private void refuseUndecided(String deciding) {
         refuse(
                 ReasonCode.SERVER_UNAVAILABLE,
-                "client '" + deciding + "', whose authentication took too long"
+                "client '" + deciding + "', whose authentication took too long, waiting for "
+                        + (answering ? "the client's AUTH" : "the application")
         );
+    }
+
+    // Sends `challenge`, an AUTH with which the first authentication of the client goes on, and
+    // has the connection read the client's answer to it, which goes to Client.answered. The
+    // deadline of the authentication counts on meanwhile. Returns false if no answer will come,
+    // after which the connection ends: it has ended or ends already, its deadline has passed,
+    // which refuses the client here if its timer has not yet, the client's Maximum Packet Size
+    // does not take the AUTH, which refuses the client [MQTT-3.1.2-24], or the AUTHs that the
+    // client has yet to read leave no room for another, as when a client sends its answers
+    // without reading what they answer. Any thread.
+    synchronized boolean challenge(Packet.Auth challenge) {
+        String deciding = authenticating;
+        if (deciding == null || ended || lastPacket != null || refusedLate(deciding)) {
+            return false;
+        }
+        Outbound queued = wire.queued(challenge, version);
+        if (queued.size() > client.sendLimit) {
+            authenticating = null;
+            refuse(
+                    ReasonCode.IMPLEMENTATION_SPECIFIC_ERROR,
+                    "client '" + deciding + "', whose Maximum Packet Size of " + client.sendLimit
+                            + " bytes takes no AUTH of " + queued.size()
+            );
+            return false;
+        }
+        boolean full = outgoing.offer(
+                ++ticket,
+                queued,
+                queued.size(),
+                true
+        ) != SendQueue.OfferResult.ACCEPTED;
+        if (full) {
+            terminate("no room for another AUTH", null);
+            return false;
+        }
+        answering = true;
+        // Only the selector resumes I/O.
+        loop.execute(this, () -> {
+            connecting = false;
+            wake();
+        });
+        return true;
+    }
+
+    // Whether the room for responses takes the CONNACK of `size` bytes that would accept the
+    // client now. The AUTHs of the client's first authentication that it has yet to read can
+    // fill the room, and a connection without room for its CONNACK ends as one without room for
+    // another AUTH does. No other response joins the queue of a connection before its CONNACK,
+    // so the CONNACK finds the room that this check found. Any thread.
+    synchronized boolean hasRoomForConnAck(int size) {
+        if (outgoing.checkCapacity(size, true) != SendQueue.OfferResult.FULL) {
+            return true;
+        }
+        terminate("no room for CONNACK", null);
+        return false;
+    }
+
+    private synchronized boolean answering() {
+        return answering;
+    }
+
+    // Notes that the client's answer to an AUTH of its first authentication has arrived, and
+    // returns whether it goes to the next step. An answer that the connection waits for no more
+    // goes nowhere, and one that arrived after the deadline refuses the client here.
+    private synchronized boolean answeredInTime() {
+        String deciding = authenticating;
+        boolean inTime = deciding != null && !ended && lastPacket == null
+                && !refusedLate(deciding);
+        answering = false;
+        return inTime;
     }
 
     synchronized void keepAlive(int seconds) {
@@ -1192,7 +1337,8 @@ final class Connection {
         }
     }
 
-    private void cancel(Timer.Cancellable task) {
+    // Cancels `task`, a timer of the connection, such as that of a re-authentication.
+    void cancel(Timer.Cancellable task) {
         try {
             task.cancel();
         } catch (Throwable failure) {
@@ -1256,7 +1402,7 @@ final class Connection {
             return;
         }
         ended = true;
-        client.letGoOfWaitingConnect();
+        client.letGoOfWaiting();
         // A connection that ends with a last packet already holds its reason.
         if (endReason.isEmpty()) {
             endReason = reason;
@@ -1335,19 +1481,62 @@ final class Connection {
 
     // Ends the connection for a failure in handling one of its packets, as the reader ends it for
     // one in reading: a packet that breaks the protocol with DISCONNECT, after which the writer
-    // closes it.
+    // closes it. A client whose CONNECT still waits to be accepted or refused has had no CONNACK,
+    // before which a server sends no DISCONNECT, so its CONNACK tells it of such a packet.
     void failed(String operation, Throwable failure) {
+        failed(operation, failure, () -> true);
+    }
+
+    // Ends the connection as above if `due` says so, and leaves it as it is otherwise. `due`
+    // runs under the connection's monitor, in the hold in which the connection ends, so that
+    // what it finds holds as the connection ends: no packet of the client's arrives in
+    // between. The end goes to the session outside that hold, which takes the session's inbox.
+    void failed(String operation, Throwable failure, BooleanSupplier due) {
         String reason = failureReason(operation, failure);
         DisconnectReason kind = switch (failure) {
             case PacketDecodeException _ -> DisconnectReason.PROTOCOL_ERROR;
             case IOException _ -> DisconnectReason.CONNECTION_LOST;
             default -> DisconnectReason.BROKER_ERROR;
         };
-        if (failure instanceof PacketDecodeException violation) {
-            disconnect(violation.reasonCode(), reason, kind);
+        synchronized (this) {
+            if (!due.getAsBoolean()) {
+                return;
+            }
+            if (failure instanceof PacketDecodeException violation
+                    && !refusedUndecided(violation.reasonCode(), reason)) {
+                disconnect(violation.reasonCode(), reason, kind);
+            }
+            if (lastPacket == null) {
+                terminate(reason, kind);
+            }
         }
         if (!endsWithLastPacket()) {
             close(reason, kind);
         }
+    }
+
+    // Refuses the client whose CONNECT waits to be accepted or refused, if one does, for a packet
+    // that broke the protocol with `reasonCode`, for `reason`, and returns whether one did.
+    // CONNACK has reason codes for a packet that is malformed or too large. What else a packet
+    // can break, such as the rules of a Topic Alias, has a reason code in DISCONNECT alone, and
+    // reaches the client as a protocol error. A packet that arrived after the deadline of the
+    // authentication refuses the client for the deadline, whatever it broke.
+    private synchronized boolean refusedUndecided(ReasonCode reasonCode, String reason) {
+        String deciding = authenticating;
+        if (deciding == null || ended || lastPacket != null) {
+            return false;
+        }
+        if (refusedLate(deciding)) {
+            return true;
+        }
+        authenticating = null;
+        refuse(
+                switch (reasonCode) {
+                    case MALFORMED_PACKET, PACKET_TOO_LARGE -> reasonCode;
+                    default -> ReasonCode.PROTOCOL_ERROR;
+                },
+                "client '" + deciding + "' for a packet in its authentication: " + reason
+        );
+        return true;
     }
 }

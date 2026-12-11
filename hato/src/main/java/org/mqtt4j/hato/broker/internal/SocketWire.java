@@ -145,11 +145,11 @@ final class SocketWire implements Wire {
     }
 
     @Override
-    public @Nullable Arrival next(boolean connected, MqttVersion version) {
+    public @Nullable Arrival next(boolean opened, MqttVersion version) {
         while (input.hasRemaining()) {
             byte[] bytes = frames.next(input);
             if (bytes != null) {
-                Packet packet = connected
+                Packet packet = opened
                         ? PacketCodec.of(version).decode(bytes)
                         : PacketCodec.decodeConnect(bytes, Connection.SUPPORTED_VERSIONS);
                 return new Arrival(packet, bytes.length);

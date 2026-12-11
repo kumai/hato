@@ -13,6 +13,7 @@ import org.jspecify.annotations.Nullable;
 
 import org.mqtt4j.hato.broker.internal.BrokerServer;
 import org.mqtt4j.hato.internal.inproc.InprocBrokers;
+import org.mqtt4j.hato.internal.protocol.MqttString;
 
 import static java.util.Objects.requireNonNull;
 
@@ -20,8 +21,9 @@ import static java.util.Objects.requireNonNull;
 /// Every setting has a default, so [#start()] can follow [MqttBroker#builder()] at once. Each
 /// setter rejects a value that is invalid on its own with [IllegalArgumentException] at once, and
 /// [#start()] rejects settings that do not work together in the same way: a listener at an
-/// address other than a loopback one without an [Authenticator] or [#allowAnonymous()], TLS
-/// parameters without a TLS listener, and TLS settings that it cannot use.
+/// address other than a loopback one without an [Authenticator], an [EnhancedAuthenticator], or
+/// [#allowAnonymous()], TLS parameters without a TLS listener, and TLS settings that it cannot
+/// use.
 ///
 /// The limits here are the ones that an application may need to change. The broker keeps its
 /// other limits internal, and they may change. The limits on retained messages and on the
@@ -52,8 +54,9 @@ public final class MqttBrokerBuilder {
 
     private @Nullable Consumer<SSLParameters> sslParameters;
 
-    // Whether an authenticator decides on the clients, or the application has allowed clients
-    // without one; either lets the broker listen beyond the loopback address.
+    // Whether an authenticator or an enhanced authenticator checks the clients, or the
+    // application has allowed clients without a check; either lets the broker listen beyond the
+    // loopback address.
     private boolean authenticated;
 
     private boolean anonymousAllowed;
@@ -65,8 +68,8 @@ public final class MqttBrokerBuilder {
     /// assigns. Without this or [#listenTls(InetSocketAddress, SSLContext)], the broker listens
     /// plain at the loopback address with a port that the system assigns; with
     /// [#listenTls(InetSocketAddress, SSLContext)] alone, it listens with TLS alone. An address
-    /// other than a loopback one, the wildcard address included, needs an [Authenticator] or
-    /// [#allowAnonymous()].
+    /// other than a loopback one, the wildcard address included, needs an [Authenticator], an
+    /// [EnhancedAuthenticator], or [#allowAnonymous()].
     ///
     /// @param value
     ///   the address to listen at
@@ -82,9 +85,9 @@ public final class MqttBrokerBuilder {
     /// [#listen(InetSocketAddress)] sets on another port. `context` holds the broker's key and the
     /// trust in client certificates, and [#sslParameters(Consumer)] adjusts the parameters of its
     /// connections. An address other than a loopback one, the wildcard address included, needs an
-    /// [Authenticator] or [#allowAnonymous()], as for a plain listener: TLS authenticates the
-    /// broker, and the clients only through the certificates that the application has the broker
-    /// ask for and check.
+    /// [Authenticator], an [EnhancedAuthenticator], or [#allowAnonymous()], as for a plain
+    /// listener: TLS authenticates the broker, and the clients only through the certificates that
+    /// the application has the broker ask for and check.
     ///
     /// Initialize `context` before [#start()] and do not initialize it again while the broker
     /// runs. Each connection takes a new [SSLEngine] of `context`, so key and trust managers that
@@ -291,9 +294,10 @@ public final class MqttBrokerBuilder {
         return this;
     }
 
-    /// Has `value` decide on every client that connects; see [Authenticator]. Without one, which
-    /// is the default, the broker accepts every client and lets it publish and subscribe to every
-    /// topic.
+    /// Has `value` decide on every client that connects without an Authentication Method; see
+    /// [Authenticator]. Without one, which is the default, the broker accepts every such client
+    /// and lets it publish and subscribe to every topic, unless it has an
+    /// [EnhancedAuthenticator]: see [#enhancedAuthenticator(String, EnhancedAuthenticator)].
     ///
     /// @param value
     ///   the authenticator
@@ -305,14 +309,64 @@ public final class MqttBrokerBuilder {
         return this;
     }
 
-    /// Lets the broker accept clients without an [Authenticator] when it listens at an address
-    /// other than a loopback one. Without this or an authenticator, [#start()] refuses such an
-    /// address, so that a broker never opens to a network without a check on its clients unless
-    /// the application asks for it.
+    /// Has `value` authenticate the clients that connect with the Authentication Method `method`
+    /// of MQTT 5.0; see [EnhancedAuthenticator]. Each method has one enhanced authenticator: a
+    /// later call for the same method replaces it. The method of a CONNECT is a registered one
+    /// only if the two are exactly equal. The broker refuses a CONNECT with any other method
+    /// with Bad authentication method, without asking the application, as a broker without an
+    /// enhanced authenticator refuses every method.
+    ///
+    /// A broker with an enhanced authenticator accepts no client without a check. A CONNECT
+    /// without a method, as every MQTT 3.1.1 client sends it, goes to the [Authenticator] if the
+    /// broker has one. Without one it is refused as not authorized, with return code 5 in MQTT
+    /// 3.1.1, unless [#allowAnonymous()] has the broker accept it. The same holds for the
+    /// application's own clients in the same JVM. An [Authenticator] can let those in alone: it
+    /// accepts the requests that have no [Authenticator.Request#remoteAddress()] and refuses the
+    /// others.
+    ///
+    /// @param method
+    ///   the Authentication Method: a nonempty MQTT UTF-8 string of at most 65535 bytes, without
+    ///   a control character or a noncharacter, as the broker takes it from a CONNECT (see
+    ///   [MqttBroker])
+    /// @param value
+    ///   the enhanced authenticator of the clients that connect with `method`
+    /// @return
+    ///   this builder
+    public MqttBrokerBuilder enhancedAuthenticator(String method, EnhancedAuthenticator value) {
+        requireNonNull(method, "method");
+        requireNonNull(value, "enhancedAuthenticator");
+        if (method.isEmpty()) {
+            throw new IllegalArgumentException("Authentication method must not be empty");
+        }
+        // A method that the broker takes from no CONNECT would leave its authenticator without
+        // a client, which the application would learn only as its clients fail to connect.
+        MqttString.validate(method);
+        if (MqttString.hasDisallowedCodePoint(method)) {
+            throw new IllegalArgumentException(
+                    "Authentication method contains a control character or a noncharacter"
+            );
+        }
+        settings.enhancedAuthenticator(method, value);
+        authenticated = true;
+        return this;
+    }
+
+    /// Lets the broker accept clients without a check on them, in two places. [#start()] refuses
+    /// a listener at an address other than a loopback one unless this, an [Authenticator], or an
+    /// [EnhancedAuthenticator] is set, so that a broker never opens to a network without a check
+    /// on its clients unless the application asks for it. And a broker with an
+    /// [EnhancedAuthenticator] and no [Authenticator] accepts a CONNECT without an Authentication
+    /// Method only with this, over a network or not, and then lets the client publish and
+    /// subscribe to every topic.
+    ///
+    /// It overrides no refusal: an [Authenticator] still decides on every CONNECT without a
+    /// method, a method without an [EnhancedAuthenticator] is still refused, and so is a client
+    /// that its [EnhancedAuthenticator] refuses.
     ///
     /// @return
     ///   this builder
     public MqttBrokerBuilder allowAnonymous() {
+        settings.allowAnonymous();
         anonymousAllowed = true;
         return this;
     }
@@ -322,8 +376,13 @@ public final class MqttBrokerBuilder {
     /// milliseconds. A client whose decision takes longer is refused with Server unavailable,
     /// return code 3 in MQTT 3.1.1, and the decision is ignored when it comes.
     ///
+    /// For a client of an [EnhancedAuthenticator], it limits the whole authentication of the
+    /// CONNECT in the same way, the time that the client takes to answer included. While a
+    /// connected client authenticates again, it limits only how long the client takes to answer
+    /// each challenge; see [EnhancedAuthenticator].
+    ///
     /// @param value
-    ///   the longest wait for a decision
+    ///   the longest wait for a decision, or for a client that authenticates
     /// @return
     ///   this builder
     public MqttBrokerBuilder authenticationTimeout(Duration value) {
@@ -373,9 +432,9 @@ public final class MqttBrokerBuilder {
     /// @throws IOException
     ///   if a listening socket cannot be opened
     /// @throws IllegalArgumentException
-    ///   if a listener's address is not a loopback one and neither an [Authenticator] nor
-    ///   [#allowAnonymous()] is set, if TLS parameters are set without a TLS listener, or if the
-    ///   TLS context or parameters cannot be used
+    ///   if a listener's address is not a loopback one and none of an [Authenticator], an
+    ///   [EnhancedAuthenticator], and [#allowAnonymous()] is set, if TLS parameters are set
+    ///   without a TLS listener, or if the TLS context or parameters cannot be used
     /// @throws IllegalStateException
     ///   if a running broker has the name that this builder gives
     public MqttBroker start() throws IOException {
@@ -387,8 +446,8 @@ public final class MqttBrokerBuilder {
         boolean beyondLoopback = beyondLoopback(plain) || beyondLoopback(secure);
         if (beyondLoopback && !authenticated && !anonymousAllowed) {
             throw new IllegalArgumentException(
-                    "A broker that listens beyond the loopback address needs an authenticator"
-                            + " or allowAnonymous()"
+                    "A broker that listens beyond the loopback address needs an authenticator,"
+                            + " an enhanced authenticator, or allowAnonymous()"
             );
         }
         SSLContext context = sslContext;

@@ -1,12 +1,14 @@
 package org.mqtt4j.hato.client.internal;
 
 import java.time.Duration;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.OptionalInt;
 import java.util.concurrent.TimeoutException;
+import java.util.function.BooleanSupplier;
 
 import org.jspecify.annotations.Nullable;
 
@@ -20,6 +22,7 @@ import org.mqtt4j.hato.MqttConnectException;
 import org.mqtt4j.hato.MqttConnectionLostException;
 import org.mqtt4j.hato.MqttCredentials;
 import org.mqtt4j.hato.MqttMessage;
+import org.mqtt4j.hato.MqttNotConnectedException;
 import org.mqtt4j.hato.MqttProtocolException;
 import org.mqtt4j.hato.MqttSubscriptionRefusedException;
 import org.mqtt4j.hato.MqttVersion;
@@ -36,6 +39,8 @@ import org.mqtt4j.hato.internal.protocol.Packet;
 import org.mqtt4j.hato.internal.protocol.PacketCodec;
 import org.mqtt4j.hato.internal.protocol.PacketDecodeException;
 import org.mqtt4j.hato.internal.protocol.PacketIds;
+import org.mqtt4j.hato.internal.protocol.Properties;
+import org.mqtt4j.hato.internal.protocol.Property;
 import org.mqtt4j.hato.internal.protocol.PropertyId;
 
 import static java.util.Objects.requireNonNull;
@@ -112,21 +117,46 @@ final class SessionCore {
 
         /// Closes the current connection, which the attempt gave up and whose DISCONNECT is
         /// written, while its end still reaches the core through [SessionCore#failed] once its
-        /// transport has closed. A transport that closes gracefully does so after the broker
-        /// has closed the connection too.
+        /// transport has closed. A transport that closes gracefully first leaves the broker
+        /// some time to close the connection too.
         void finishConnection();
 
         void connectionRequested(boolean requested);
 
         void evaluateCredentials(ConnectionAttempt attempt);
 
-        /// Called when the attempt ends before its credentials arrive.
-        void cancelCredentials(ConnectionAttempt attempt);
+        /// Has the application make `call` of the authentication of `requester`, with the
+        /// authentication `data` of the broker's packet that the call answers, null for none.
+        /// [SessionCore#authentication] then reports what the call gave for an attempt, and
+        /// [SessionCore#reauthentication] for a re-authentication. Called only for a client with
+        /// an Authentication Method.
+        void authenticate(
+                Requester requester,
+                AuthenticationCall call,
+                byte @Nullable [] data
+        );
+
+        /// Called when the attempt ends before its credentials arrive, and when the
+        /// authentication of the attempt ends otherwise than with the application accepting the
+        /// connection: a call of the application's that the attempt waits for is interrupted and
+        /// its result dropped, and the application's exchange is let go. An attempt may call it
+        /// more than once. A re-authentication calls it likewise when it goes on no more: the
+        /// broker does not take its first data, or its connection writes DISCONNECT, or ends.
+        void cancelCalls(Requester requester);
 
         void openTransport(long generation, Duration timeout);
 
+        /// Stops reading from the connection, where its transport can stop, until [#admit] opens
+        /// admission for it. What the transport had begun to hand over still arrives.
+        void stopReading(long generation);
+
+        /// Counts a QoS 0 publication that the core dropped for want of room, as the shell
+        /// counts one that its mailbox has no room for.
+        void droppedPublication();
+
         /// Opens admission for the connection a CONNACK established. Continued subscriptions are
-        /// reconciled next, so observers completed there can already use the connection.
+        /// reconciled next, so observers completed there can already use the connection. A
+        /// connection that [#stopReading] stopped reads on.
         void admit(long generation);
 
         /// Announces the admitted connection once continued subscriptions are reconciled.
@@ -194,7 +224,9 @@ final class SessionCore {
 
         boolean readyDelivery(long token);
 
-        /// The numbered session replaced the previous one, whose receptions and failures lapse.
+        /// The receptions of the session with the number before `session` ended, and with them
+        /// what the application still does with their deliveries: no acknowledgement of one
+        /// counts any longer, and no failure of one stops the client.
         void sessionChanged(long session);
 
         void removeSubscription(long id, Subscription handle, @Nullable Throwable cause);
@@ -332,6 +364,21 @@ final class SessionCore {
 
     private static final Duration STABLE_CONNECTION = Duration.ofSeconds(30);
 
+    // What the DISCONNECT of a connection that an attempt hands off says when the CONNECT
+    // started a session of the broker's that would outlive the connection: the session ends
+    // with the connection.
+    private static final Properties SESSION_ENDS = new Properties(List.of(
+            new Property.FourByteValue(PropertyId.SESSION_EXPIRY_INTERVAL, 0)
+    ));
+
+    // The bytes of the DISCONNECT that says so, and of the one that says nothing, which the
+    // broker's Maximum Packet Size may not allow.
+    private static final int SESSION_ENDS_BYTES = PacketCodec.of(MqttVersion.V5)
+            .size(new Packet.Disconnect(ReasonCode.SUCCESS, SESSION_ENDS));
+
+    private static final int DISCONNECT_BYTES = PacketCodec.of(MqttVersion.V5)
+            .size(new Packet.Disconnect(ReasonCode.SUCCESS, EMPTY));
+
     private final Port port;
 
     private final String clientId;
@@ -350,6 +397,14 @@ final class SessionCore {
     private final MqttVersion version;
 
     private final boolean credentialsRequired;
+
+    // Whether the client authenticates with an Authentication Method (MQTT 5.0 section 4.12),
+    // in calls of the application's that each attempt makes.
+    private final boolean authenticates;
+
+    // The most bytes of received packets that a connection keeps while the application accepts
+    // its CONNACK, as the mailbox admits them; see Acceptance.
+    private final long heldByteLimit;
 
     private final ConnectionRequest request;
 
@@ -382,6 +437,14 @@ final class SessionCore {
 
     private @Nullable MqttCredentials attemptCredentials;
 
+    // The call of the application's authentication that the connecting attempt waits for, or
+    // null while it waits for none.
+    private @Nullable AuthenticationCall calling;
+
+    // The authentication data that the connecting attempt's CONNECT carries, which the call that
+    // began the authentication returned; null for none.
+    private byte @Nullable [] attemptAuthentication;
+
     private long nextTicket;
 
     // When the current connection of the attempt must have been established, on the client's
@@ -390,8 +453,9 @@ final class SessionCore {
 
     private Session session = new Session();
 
-    // Identifies the current session to delivery and mailbox code, which run outside the actor
-    // and must not reach its state. Every replacement of the session advances it.
+    // Identifies the session of the receptions to delivery and mailbox code, which run outside
+    // the actor and must not reach its state. Whatever ends those receptions advances it: a
+    // replacement of the session, and a CONNACK that starts a session of the broker's.
     private long sessionNumber = 1;
 
     // Incoming acknowledgements and outgoing PUBREL share the reserved send quota. Returned
@@ -482,6 +546,46 @@ final class SessionCore {
             ClientLimits limits,
             boolean sessionStored
     ) {
+        this(
+                port,
+                clientId,
+                timeout,
+                keepAlive,
+                version,
+                sessionExpiry,
+                maxPacketSize,
+                will,
+                credentialsRequired,
+                null,
+                backoff,
+                rules,
+                responseTimeout,
+                disconnectionOf,
+                limits,
+                sessionStored
+        );
+    }
+
+    /// A core like that of the other constructors, which authenticates with
+    /// `authenticationMethod` unless that is null. Only an MQTT 5.0 client has a method.
+    SessionCore(
+            Port port,
+            String clientId,
+            Duration timeout,
+            Duration keepAlive,
+            MqttVersion version,
+            Duration sessionExpiry,
+            int maxPacketSize,
+            Packet.@Nullable Will will,
+            boolean credentialsRequired,
+            @Nullable String authenticationMethod,
+            ReconnectBackoff backoff,
+            RetryRules rules,
+            Duration responseTimeout,
+            ClientActor.DisconnectionOf disconnectionOf,
+            ClientLimits limits,
+            boolean sessionStored
+    ) {
         this.port = port;
         this.clientId = clientId;
         this.timeout = timeout;
@@ -491,6 +595,8 @@ final class SessionCore {
         stored = sessionStored && !cleanStart;
         this.version = version;
         this.credentialsRequired = credentialsRequired;
+        authenticates = authenticationMethod != null;
+        heldByteLimit = ClientActor.receiveByteLimit(maxPacketSize);
         request = new ConnectionRequest(backoff, rules);
         current = new Connection(responseTimeout, Step.FIRST);
         establishment = new ConnectionEstablishment(
@@ -499,7 +605,8 @@ final class SessionCore {
                 keepAlive,
                 sessionExpiry,
                 maxPacketSize,
-                will
+                will,
+                authenticationMethod
         );
         var context = new PartContext();
         PacketCodec codec = PacketCodec.of(version);
@@ -765,8 +872,8 @@ final class SessionCore {
 
     void connect(ConnectionAttempt attempt, long now) {
         eventTime = now;
-        // Reporting a violation is the client's own disconnect, not a pending disconnect().
-        boolean reporting = current.violation != null;
+        // Reporting a failure is the client's own disconnect, not a pending disconnect().
+        boolean reporting = current.reported != null;
         if (state == State.CLOSED || (state == State.DISCONNECTING && !reporting)) {
             if (attempt.operation != 0) {
                 port.complete(
@@ -788,7 +895,7 @@ final class SessionCore {
         if (attempt.operation != 0) {
             request.awaitConnection(attempt.operation);
         }
-        // The standing request decides what follows a connection that ends for a violation.
+        // The standing request decides what follows a connection that ends for what it reports.
         if (state == State.CONNECTING || reporting) {
             return;
         }
@@ -812,9 +919,22 @@ final class SessionCore {
         port.beginAttempt(generation, attempt, number);
         port.schedule(generation, Timer.CONNECT, timeout);
         if (credentialsReady) {
-            port.openTransport(generation, timeout);
+            authenticateOrOpen(timeout);
         } else {
             port.evaluateCredentials(attempt);
+        }
+    }
+
+    /// Goes on with the connecting attempt once it has its credentials, with `remaining` of its
+    /// connection deadline. A client with an Authentication Method begins its authentication
+    /// first, whose first data the CONNECT carries: like the credentials, the application gives
+    /// it before the transport opens.
+    private void authenticateOrOpen(Duration remaining) {
+        if (authenticates) {
+            calling = AuthenticationCall.FIRST;
+            port.authenticate(requireNonNull(connecting), AuthenticationCall.FIRST, null);
+        } else {
+            port.openTransport(generation, remaining);
         }
     }
 
@@ -893,7 +1013,186 @@ final class SessionCore {
         }
         attemptCredentials = requireNonNull(value);
         credentialsReady = true;
-        port.openTransport(generation, Duration.ofNanos(remaining));
+        authenticateOrOpen(Duration.ofNanos(remaining));
+    }
+
+    /// Takes what the call of the application's authentication gave that `attempt` waits for:
+    /// the authentication `data` that it returned, null for none, or its `failure`, which fails
+    /// the attempt. The first call opens the transport, an answer goes to the broker in an AUTH,
+    /// and the acceptance of the CONNACK establishes the connection.
+    void authentication(
+            ConnectionAttempt attempt,
+            byte @Nullable [] data,
+            @Nullable Throwable failure,
+            long now
+    ) {
+        eventTime = now;
+        AuthenticationCall returned = calling;
+        if (connecting != attempt || returned == null) {
+            return;
+        }
+        calling = null;
+        if (failure != null) {
+            failed(generation, new MqttConnectException("Enhanced authentication failed", failure));
+            return;
+        }
+        // The timer that ends the attempt at its deadline may not have run yet.
+        long remaining = connectionDeadline - now;
+        if (remaining <= 0) {
+            failed(generation, new TimeoutException("Authentication call deadline expired"));
+            return;
+        }
+        switch (returned) {
+            case FIRST -> {
+                attemptAuthentication = data;
+                port.openTransport(generation, Duration.ofNanos(remaining));
+            }
+            case ANSWER -> sendRequired(++nextTicket, establishment.answer(data));
+            case ACCEPTED -> accepted(now);
+        }
+    }
+
+    /// Begins a re-authentication of the established connection for the reauthenticate() call
+    /// `operation` (MQTT 5.0 section 4.12.1), which completes once the application has accepted
+    /// the AUTH with which the broker completes it. A connection has one re-authentication at a
+    /// time, and one that writes DISCONNECT begins none. Publications, subscriptions and the
+    /// keep-alive go on meanwhile. Only for a client with an Authentication Method.
+    ///
+    /// To the application a re-authentication lasts until the future of its call has completed,
+    /// which `completed` tells for this call. The core ends it before that, so the one that the
+    /// connection ended last counts as under way until then.
+    void reauthenticate(long operation, BooleanSupplier completed) {
+        Reauthentication ended = current.renewed;
+        if (state != State.CONNECTED) {
+            port.complete(operation, null, new MqttNotConnectedException());
+        } else if (current.renewing != null
+                || (ended != null && !ended.completed.getAsBoolean())) {
+            port.complete(
+                    operation,
+                    null,
+                    new IllegalStateException("A re-authentication is under way")
+            );
+        } else {
+            current.renewing = new Reauthentication(operation, completed);
+            call(AuthenticationCall.FIRST, null);
+        }
+    }
+
+    private void call(AuthenticationCall call, byte @Nullable [] data) {
+        current.renewalCall = call;
+        port.authenticate(requireNonNull(current.renewing), call, data);
+    }
+
+    /// Takes what the call of the application's authentication gave that the re-authentication
+    /// `renewing` waits for: the authentication `data` that it returned, null for none, or its
+    /// `failure`. The first call sends the AUTH that begins the re-authentication, an answer goes
+    /// to the broker in an AUTH, and the acceptance completes the reauthenticate() call.
+    ///
+    /// Until the client has sent its first AUTH, the broker knows nothing of the
+    /// re-authentication: a first call that fails, or whose data no AUTH can carry to the
+    /// broker, fails the reauthenticate() call with that failure and leaves the connection as
+    /// it is. From then on a failure ends the connection, with a DISCONNECT that lets the broker
+    /// publish the Will.
+    void reauthentication(
+            Reauthentication renewing,
+            byte @Nullable [] data,
+            @Nullable Throwable failure,
+            long now
+    ) {
+        eventTime = now;
+        AuthenticationCall returned = current.renewalCall;
+        if (current.renewing != renewing || returned == null) {
+            return;
+        }
+        current.renewalCall = null;
+        switch (returned) {
+            case FIRST -> {
+                if (failure != null) {
+                    endRenewal(failure);
+                    return;
+                }
+                Packet.Auth auth = establishment.reauthenticate(data);
+                IllegalArgumentException refusal = unsendable(auth);
+                if (refusal != null) {
+                    // The exchange that the call began ends with its re-authentication.
+                    port.cancelCalls(renewing);
+                    endRenewal(refusal);
+                } else {
+                    sendAuth(auth);
+                }
+            }
+            case ANSWER -> {
+                if (failure != null) {
+                    report(failure, ReasonCode.UNSPECIFIED_ERROR);
+                    return;
+                }
+                Packet.Auth auth = establishment.answer(data);
+                IllegalArgumentException refusal = unsendable(auth);
+                if (refusal != null) {
+                    report(refusal, ReasonCode.UNSPECIFIED_ERROR);
+                } else {
+                    sendAuth(auth);
+                }
+            }
+            case ACCEPTED -> {
+                if (failure != null) {
+                    report(failure, ReasonCode.UNSPECIFIED_ERROR);
+                } else {
+                    endRenewal(null);
+                }
+            }
+        }
+    }
+
+    // Why the client cannot send `auth`, whose size the application decides, or null if it can:
+    // the broker takes no packet of its size.
+    private @Nullable IllegalArgumentException unsendable(Packet.Auth auth) {
+        int limit = requireNonNull(current.ack).maximumPacketSize();
+        return PacketCodec.of(version).size(auth) > limit
+                ? new IllegalArgumentException(
+                        "Authentication data exceeds the broker's Maximum Packet Size"
+                )
+                : null;
+    }
+
+    // Sends `auth` of the re-authentication, which then waits for the broker's next AUTH, from
+    // the hand-over to the send on: the broker may answer before the write is reported. The
+    // response deadline counts from the completed write. An AUTH takes reserved send room, and
+    // one without room overloads the connection.
+    private void sendAuth(Packet.Auth auth) {
+        long ticket = ++nextTicket;
+        if (sendRequired(ticket, auth)) {
+            current.awaitingAuth = true;
+            current.responses.add(ticket, ResponseDeadlines.Kind.AUTH, 0);
+        }
+    }
+
+    /// Takes the AUTH that the re-authentication of the connection waits for. One that continues
+    /// the authentication goes to the application, whose answer the client sends back in an
+    /// AUTH; one that completes it goes to the application too, which accepts it.
+    private void renewed(Packet.Auth auth) {
+        current.awaitingAuth = false;
+        current.responses.answered(ResponseDeadlines.Kind.AUTH, 0);
+        PacketDecodeException violation = establishment.violationOfRenewal(auth);
+        if (violation != null) {
+            failed(generation, violation);
+            return;
+        }
+        call(
+                auth.reasonCode() == ReasonCode.SUCCESS
+                        ? AuthenticationCall.ACCEPTED
+                        : AuthenticationCall.ANSWER,
+                ConnectionEstablishment.authenticationData(auth.properties())
+        );
+    }
+
+    // Ends the re-authentication of the connection, which goes on, and completes its
+    // reauthenticate() call, with `failure` unless that is null.
+    private void endRenewal(@Nullable Throwable failure) {
+        Reauthentication renewing = requireNonNull(current.renewing);
+        current.renewing = null;
+        current.renewed = renewing;
+        port.complete(renewing.operation, null, failure);
     }
 
     private void sendConnect() {
@@ -905,6 +1204,7 @@ final class SessionCore {
             sendRequired(++nextTicket, establishment.connect(
                     current.step,
                     attemptCredentials,
+                    attemptAuthentication,
                     session.established,
                     receptions.announceReceiveMaximum()
             ));
@@ -928,21 +1228,17 @@ final class SessionCore {
             return;
         }
         if (attempting()) {
+            Acceptance accepting = current.accepting;
             if (!credentialsReady) {
                 failed(connection, protocolError("Received packet before credentials were ready"));
+            } else if (accepting != null) {
+                hold(accepting, packet, bytes, receivedAt);
+            } else if (authenticates && current.connectSent && packet instanceof Packet.Auth auth) {
+                challenged(auth);
             } else if (!(packet instanceof Packet.ConnAck ack)) {
                 failed(connection, protocolError("Expected CONNACK"));
             } else {
-                switch (establishment.accept(
-                        ack,
-                        current.step,
-                        session.established,
-                        request.attempt()
-                )) {
-                    case Outcome.Failed(var cause) -> failed(connection, cause);
-                    case Outcome.Abandoned(var refusal) -> abandon(refusal);
-                    case Outcome.Established established -> establish(established, now);
-                }
+                acknowledged(ack, now);
             }
         } else if (packet instanceof Packet.PubAck ack) {
             // Publication responses neither send nor close while disconnecting, so they can
@@ -976,12 +1272,175 @@ final class SessionCore {
             // An MQTT 5.0 broker ends the connection with a reason, which decides whether the
             // client reconnects. MQTT 3.1.1 brokers never send DISCONNECT.
             failed(connection, brokerDisconnect(ending));
+        } else if (packet instanceof Packet.Auth auth && current.awaitingAuth) {
+            // Any other AUTH breaks the protocol below: one without a re-authentication, one
+            // that arrives before the answer to the one before, and one after the AUTH that
+            // completed the re-authentication.
+            renewed(auth);
         } else {
             failed(connection, protocolError("Unexpected " + packet.getClass().getSimpleName()));
         }
         // Acknowledgements can return packet identifiers or the close exchange window.
         subscriptions.drainClosures();
         drainDeferred();
+    }
+
+    /// Takes the CONNACK `ack` of the connecting attempt's connection. A CONNACK that accepts the
+    /// connection of a client with an Authentication Method establishes it only once the
+    /// application has accepted it too, and what breaks the protocol in such a CONNACK hands the
+    /// connection off instead of closing it: the broker treats the connection as accepted from
+    /// that CONNACK on, and would publish its Will.
+    private void acknowledged(Packet.ConnAck ack, long now) {
+        boolean accepts = ack.reasonCode() == ReasonCode.SUCCESS;
+        if (accepts) {
+            if (!ack.sessionPresent()) {
+                // The CONNECT started a session of the broker's, which holds none of the
+                // client's subscriptions and knows none of its receptions, and the broker may
+                // keep it even if this connection never gets established: nothing confirms
+                // that a DISCONNECT ended it. A later connection that continues a session may
+                // so continue that one. A reception kept until then would take another
+                // publication with its packet identifier for a repetition, or for a change of
+                // QoS that breaks the protocol.
+                //
+                // Ceiling: the CONNACK may come from another broker than the one that holds
+                // the session of those receptions, and nothing tells the client so. That
+                // broker then resends a QoS 2 publication for which no PUBREC reached it, and
+                // the application gets it again, as it may any QoS 1 publication. Receptions
+                // kept as doubtful, which only a PUBLISH that could not continue them
+                // replaces, would avoid that, and would lose a new publication that arrives
+                // as a resend.
+                subscriptions.sessionStarted();
+                endReceptions();
+            }
+            current.leaving = leaving(ack);
+        }
+        if (accepts && calling != null) {
+            // An exchange takes turns: the broker accepts only after the answer to its AUTH.
+            handOff(protocolError("CONNACK before the answer to an AUTH"));
+            return;
+        }
+        switch (establishment.accept(ack, current.step, session.established, request.attempt())) {
+            case Outcome.Failed(var cause) -> {
+                if (accepts && authenticates) {
+                    handOff(cause);
+                } else {
+                    failed(generation, cause);
+                }
+            }
+            case Outcome.Abandoned(var refusal) -> abandon(refusal, EMPTY);
+            case Outcome.Established established -> {
+                if (authenticates) {
+                    awaitAcceptance(established, ack);
+                } else {
+                    establish(established, now);
+                }
+            }
+        }
+    }
+
+    /// What the DISCONNECT carries with which a hand-off gives up the connection that `ack`
+    /// accepted, or null if even the smallest DISCONNECT exceeds the broker's Maximum Packet
+    /// Size. Where the CONNECT started a session of the broker's that would outlive the
+    /// connection, the DISCONNECT has that session end with the connection, if the broker
+    /// takes a packet of its size.
+    private @Nullable Properties leaving(Packet.ConnAck ack) {
+        long limit = ConnectionEstablishment
+                .number(ack.properties(), PropertyId.MAXIMUM_PACKET_SIZE)
+                .orElse(ConnectionEstablishment.LARGEST_PACKET_SIZE);
+        if (!ack.sessionPresent() && !cleanStart && SESSION_ENDS_BYTES <= limit) {
+            return SESSION_ENDS;
+        }
+        return DISCONNECT_BYTES <= limit ? EMPTY : null;
+    }
+
+    /// Takes an AUTH that the broker sent to a client with an Authentication Method before its
+    /// CONNACK (MQTT 5.0 section 4.12). One that continues the authentication of the method goes
+    /// to the application, whose answer the client sends back in an AUTH. An exchange takes
+    /// turns, so an AUTH that arrives before the answer to the one before breaks the protocol.
+    private void challenged(Packet.Auth auth) {
+        PacketDecodeException violation = calling != null
+                ? protocolError("AUTH before the answer to the one before")
+                : establishment.violationOf(auth);
+        if (violation != null) {
+            failed(generation, violation);
+            return;
+        }
+        calling = AuthenticationCall.ANSWER;
+        port.authenticate(
+                requireNonNull(connecting),
+                AuthenticationCall.ANSWER,
+                ConnectionEstablishment.authenticationData(auth.properties())
+        );
+    }
+
+    /// Has the application accept the connection, whose CONNACK `ack` would establish it as
+    /// `established` describes: a method may have the broker prove itself with the authentication
+    /// data of that CONNACK. The connection is established once the call returns. Until then
+    /// the client sends nothing, reads no more where its transport can stop, and keeps what
+    /// still arrives; see [Acceptance].
+    private void awaitAcceptance(Outcome.Established established, Packet.ConnAck ack) {
+        current.accepting = new Acceptance(established);
+        calling = AuthenticationCall.ACCEPTED;
+        port.stopReading(generation);
+        port.authenticate(
+                requireNonNull(connecting),
+                AuthenticationCall.ACCEPTED,
+                ConnectionEstablishment.authenticationData(ack.properties())
+        );
+    }
+
+    /// Keeps `packet`, which arrived while the application accepts the CONNACK of `accepting`,
+    /// with the `bytes` and the time `receivedAt` that it arrived with. The connection has as
+    /// much room for these packets as the mailbox has for received ones, and treats a packet
+    /// without room as the mailbox does: a QoS 0 publication is dropped, and any other packet
+    /// overloads the connection, which the attempt then hands off.
+    private void hold(Acceptance accepting, Packet packet, int bytes, long receivedAt) {
+        boolean atMostOnce = packet instanceof Packet.Publish publish
+                && publish.qos() == Qos.AT_MOST_ONCE;
+        if ((atMostOnce ? accepting.atMostOnce : accepting.others).take(bytes, heldByteLimit)) {
+            accepting.held.addLast(new Held(packet, bytes, receivedAt));
+        } else if (atMostOnce) {
+            port.droppedPublication();
+        } else {
+            overloaded(
+                    generation,
+                    OverloadCause.EVENTS,
+                    new MqttCapacityException("Incoming mailbox capacity")
+            );
+        }
+    }
+
+    /// Establishes the connection whose CONNACK the application has accepted, and then takes
+    /// what the connection received meanwhile, in the order of its arrival and by the rules of
+    /// an established connection: the packets, and last the end of its transport, if it has
+    /// ended.
+    private void accepted(long now) {
+        Acceptance accepted = requireNonNull(current.accepting);
+        current.accepting = null;
+        establish(accepted.established, now);
+        // What waited for the connection goes out, as after a CONNACK that establishes one.
+        subscriptions.drainClosures();
+        drainDeferred();
+        for (Held held : accepted.held) {
+            received(generation, held.packet(), now, held.bytes(), held.receivedAt());
+        }
+        Throwable closed = accepted.closed;
+        if (closed != null) {
+            failed(generation, closed);
+        }
+    }
+
+    /// The transport of `connection` has closed for `cause`. A connection that waits for the
+    /// application to accept its CONNACK keeps the end behind what it has received, and ends
+    /// with it once it is established, as a connection does that the broker closes right after
+    /// its CONNACK; any other connection ends now.
+    void closed(long connection, Throwable cause) {
+        Acceptance accepting = current.accepting;
+        if (connection == generation && accepting != null) {
+            accepting.closed = cause;
+        } else {
+            failed(connection, cause);
+        }
     }
 
     /// Establishes the current connection as `established` describes: its CONNACK continues the
@@ -992,6 +1451,9 @@ final class SessionCore {
         ConnAck result = established.ack();
         boolean sessionPresent = result.sessionPresent();
         if (!sessionPresent) {
+            // Ceiling: the CONNACK ended the receptions already, so this ends none, and takes
+            // a pass over the delivery lanes to say so. Replacing only the rest of the session
+            // here would save the pass, and would rest on the CONNACK having done its part.
             discardSession();
             session.established = true;
             if (!cleanStart) {
@@ -1019,6 +1481,7 @@ final class SessionCore {
         port.cancel(Timer.CONNECT);
         connecting = null;
         attemptCredentials = null;
+        attemptAuthentication = null;
         if (state == State.DISCONNECTING) {
             beginDisconnect(ReasonCode.SUCCESS);
         } else {
@@ -1052,25 +1515,29 @@ final class SessionCore {
             drainDeferred();
         }
         if (ticket == current.disconnectTicket) {
-            PacketDecodeException violation = current.violation;
-            if (violation != null) {
+            Throwable reported = current.reported;
+            if (reported != null) {
                 // This DISCONNECT lets the broker publish the Will, so it cannot also satisfy a
                 // disconnect() requested meanwhile; the end fails that call.
-                end(violation, EndReason.CONNECTION_FAILURE);
+                end(reported, EndReason.CONNECTION_FAILURE);
                 return;
             }
-            MqttConnectException refusal = current.sessionRefusal;
-            // Unless a disconnect() was requested meanwhile, the attempt goes on once the broker
-            // has closed this connection too. A broker that took the next connection's CONNECT
-            // before this DISCONNECT would end this connection as taken over and publish its
-            // Will; one that sees it closed has handled the DISCONNECT. The DISCONNECT deadline
-            // still bounds the wait.
-            if (current.abandoned && refusal == null && state == State.CONNECTING) {
+            // Only a connection that the attempt gave up has its DISCONNECT written with a
+            // refusal, or while the client still connects. The attempt goes on, or fails with
+            // that refusal, once the transport has closed the connection, which leaves the
+            // broker the time that the transport allows it to close the connection first. A
+            // broker that took the next connection's CONNECT before this DISCONNECT would end
+            // this connection as taken over, publish its Will, and keep the session that the
+            // DISCONNECT ends. The wait makes that less likely and cannot rule it out: the end
+            // of the transport does not tell that the broker has handled the DISCONNECT. The
+            // DISCONNECT deadline still bounds the wait. Without a refusal, a disconnect()
+            // requested meanwhile ends the connection now, as it does any other.
+            if (current.sessionRefusal != null || state == State.CONNECTING) {
                 current.closing = true;
                 port.finishConnection();
                 return;
             }
-            disconnectWritten(refusal);
+            disconnectWritten(null);
         }
     }
 
@@ -1197,12 +1664,7 @@ final class SessionCore {
         switch (timer) {
             case CONNECT -> {
                 if (attempting()) {
-                    String phase = !credentialsReady
-                            ? "Credentials"
-                            : !current.transportConnected
-                                    ? "Transport connection"
-                                    : awaitingClaim() ? "Session claim" : "CONNACK";
-                    failed(connection, new TimeoutException(phase + " deadline expired"));
+                    failed(connection, new TimeoutException(awaited() + " deadline expired"));
                 }
             }
             case KEEP_ALIVE -> {
@@ -1260,6 +1722,25 @@ final class SessionCore {
         }
     }
 
+    /// What the connecting attempt waits for, for the message of its expired deadline: a call of
+    /// the application's, or a step of the connection, the last of which is a packet of the
+    /// broker's.
+    private String awaited() {
+        if (!credentialsReady) {
+            return "Credentials";
+        }
+        if (calling != null) {
+            return "Authentication call";
+        }
+        if (!current.transportConnected) {
+            return "Transport connection";
+        }
+        if (awaitingClaim()) {
+            return "Session claim";
+        }
+        return authenticates ? "AUTH or CONNACK" : "CONNACK";
+    }
+
     private void scheduleKeepAlive(long now) {
         long remaining = current.keepAlive.toNanos() - (now - current.lastSent);
         port.schedule(generation, Timer.KEEP_ALIVE, Duration.ofNanos(Math.max(0, remaining)));
@@ -1302,34 +1783,82 @@ final class SessionCore {
     }
 
     /// Gives up the attempt's connection after its successful CONNACK, closing it with
-    /// DISCONNECT so that the broker discards its Will. Without `refusal`, the attempt continues
-    /// on its next connection once DISCONNECT is written; with it, the attempt fails then.
-    private void abandon(@Nullable MqttConnectException refusal) {
+    /// DISCONNECT so that the broker discards its Will. Once the transport has closed the
+    /// connection after that DISCONNECT, the attempt continues on its next connection, or fails
+    /// with `refusal` if there is one. The DISCONNECT carries `properties`.
+    private void abandon(@Nullable MqttConnectException refusal, Properties properties) {
         current.abandoned = true;
         current.sessionRefusal = refusal;
         port.cancel(Timer.CONNECT);
-        beginDisconnect(ReasonCode.SUCCESS);
+        beginDisconnect(ReasonCode.SUCCESS, properties);
+    }
+
+    /// Hands off the connection of a client with an Authentication Method, which the broker's
+    /// CONNACK accepted, because the attempt fails for `cause` before the application has
+    /// accepted the connection too. The client gives the connection up with DISCONNECT, so that
+    /// the broker discards its Will, and the attempt fails with `cause` once the transport has
+    /// closed the connection after it.
+    ///
+    /// Where the CONNECT started a session of the broker's that would outlive the connection,
+    /// the DISCONNECT has that session end with the connection, if the broker takes a packet
+    /// of its size: a later attempt need not find a session that is not the client's own. One
+    /// that still finds it subscribes again, and takes what it receives for new publications,
+    /// since the client keeps no reception from that CONNACK on; see
+    /// [#acknowledged(Packet.ConnAck, long)]. The client's own session stays as it is
+    /// otherwise, since the application did not accept the CONNACK, and what the connection
+    /// received since is dropped. A connection whose transport has closed meanwhile takes no
+    /// DISCONNECT, and neither does one whose broker takes no packet of a DISCONNECT's size:
+    /// the client closes it, and the attempt fails at once. The broker may then publish the
+    /// Will.
+    private void handOff(Throwable cause) {
+        Acceptance accepting = current.accepting;
+        current.accepting = null;
+        calling = null;
+        port.cancelCalls(requireNonNull(connecting));
+        MqttConnectException refusal = attemptFailure(published(cause));
+        Throwable closed = accepting == null ? null : accepting.closed;
+        Properties properties = current.leaving;
+        if (closed == null && properties != null) {
+            abandon(refusal, properties);
+        } else {
+            current.abandoned = true;
+            current.sessionRefusal = refusal;
+            end(closed, EndReason.CONNECTION_FAILURE);
+        }
     }
 
     /// Tells an MQTT 5.0 broker why the client ends the established connection: DISCONNECT with
-    /// the reason code of `violation`, which the client found in what the broker sent (MQTT 5.0
-    /// section 4.13). Nothing else is sent after it, as during a requested disconnect, but the
+    /// `reason`, for `cause`, which is a violation that the client found in what the broker sent
+    /// (MQTT 5.0 section 4.13), or the failure of the application's re-authentication (section
+    /// 4.12.1). Nothing else is sent after it, as during a requested disconnect, but the
     /// application's connection request stands. The completed write, its deadline, a full or
-    /// closed send queue, or any other failure ends the connection with `violation`.
-    private void reportViolation(PacketDecodeException violation) {
-        current.violation = violation;
+    /// closed send queue, or any other failure ends the connection with `cause`.
+    private void report(Throwable cause, ReasonCode reason) {
+        current.reported = cause;
         state = State.DISCONNECTING;
-        beginDisconnect(violation.reasonCode());
+        beginDisconnect(reason);
     }
 
     private void beginDisconnect(ReasonCode reason) {
+        beginDisconnect(reason, EMPTY);
+    }
+
+    private void beginDisconnect(ReasonCode reason, Properties properties) {
         port.cancel(Timer.KEEP_ALIVE);
         port.cancel(Timer.PING);
         port.cancel(Timer.STABLE);
         port.cancel(Timer.RESPONSE);
+        Reauthentication renewing = current.renewing;
+        if (renewing != null) {
+            // A connection that writes DISCONNECT goes on with no re-authentication: what a
+            // call returns from now on counts for nothing, and no further AUTH or DISCONNECT
+            // follows. The end of the connection fails the reauthenticate() call.
+            current.renewalCall = null;
+            port.cancelCalls(renewing);
+        }
         current.disconnectTicket = ++nextTicket;
         port.schedule(generation, Timer.DISCONNECT, timeout);
-        sendRequired(current.disconnectTicket, new Packet.Disconnect(reason, EMPTY));
+        sendRequired(current.disconnectTicket, new Packet.Disconnect(reason, properties));
     }
 
     private boolean sendRequired(long ticket, Packet packet) {
@@ -1352,28 +1881,37 @@ final class SessionCore {
         if (connection != generation || !connectionActive()) {
             return;
         }
+        Acceptance accepting = current.accepting;
+        if (accepting != null) {
+            // The broker has accepted the connection, so whatever fails the attempt before the
+            // application has accepted it too hands the connection off.
+            handOff(cause);
+            return;
+        }
         if (current.closing) {
             // The connection that the attempt gave up has ended after its DISCONNECT, or its
-            // DISCONNECT deadline has expired first. The attempt goes on, unless a disconnect()
-            // arrived meanwhile.
-            if (state == State.CONNECTING) {
+            // DISCONNECT deadline has expired first. The attempt fails with its refusal, or
+            // goes on without one unless a disconnect() arrived meanwhile.
+            MqttConnectException refusal = current.sessionRefusal;
+            if (refusal == null && state == State.CONNECTING) {
                 openNextConnection(eventTime);
             } else {
-                disconnectWritten(null);
+                disconnectWritten(refusal);
             }
             return;
         }
-        PacketDecodeException reported = current.violation;
+        Throwable reported = current.reported;
         if (reported != null) {
-            // While the DISCONNECT that reports a violation is written, more of the same input
-            // changes nothing; any other failure closes the connection at once, as the first.
+            // While the DISCONNECT that reports a failure is written, more input that breaks the
+            // protocol changes nothing; any other failure closes the connection at once, as the
+            // first.
             if (!(cause instanceof PacketDecodeException)) {
                 end(reported, EndReason.CONNECTION_FAILURE);
             }
         } else if (cause instanceof PacketDecodeException violation
                 && version == MqttVersion.V5
                 && state == State.CONNECTED) {
-            reportViolation(violation);
+            report(violation, violation.reasonCode());
         } else {
             end(cause, EndReason.CONNECTION_FAILURE);
         }
@@ -1385,9 +1923,9 @@ final class SessionCore {
         if (connection != generation || !connectionActive()) {
             return;
         }
-        // While the DISCONNECT that reports a violation is written, the violation stays the
+        // While the DISCONNECT that reports a failure is written, that failure stays the
         // connection's cause, so the overload does not end it.
-        if (current.violation == null) {
+        if (current.reported == null) {
             overloads[cause.ordinal()]++;
         }
         failed(connection, failure);
@@ -1423,15 +1961,12 @@ final class SessionCore {
         // connection state from here on, and the parts replace theirs as they settle it below.
         Connection ended = current;
         current = new Connection(responseTimeout, Step.FIRST);
-        if (cause instanceof PacketDecodeException failure) {
-            // Both listener notifications and pending operations expose the same public cause.
-            cause = new MqttProtocolException(
-                    requireNonNull(failure.getMessage()),
-                    failure.reasonCode(),
-                    failure
-            );
+        if (cause != null) {
+            cause = published(cause);
         }
-        if (cause instanceof MqttBrokerDisconnectException ending
+        // What the client reported is its own finding, whatever the application threw.
+        if (ended.reported == null
+                && cause instanceof MqttBrokerDisconnectException ending
                 && ending.reasonCode() == ReasonCode.SESSION_TAKEN_OVER) {
             takenOver = true;
         }
@@ -1448,12 +1983,10 @@ final class SessionCore {
         }
         // Pending connect() calls that this end gives up fail with this exception, and a failed
         // attempt reports the same instance to the listener.
-        MqttConnectException attemptFailure = switch (cause) {
-            // Only a requested disconnect or close ends without a cause.
-            case null -> new MqttConnectException("Connection request withdrawn");
-            case MqttConnectException failure -> failure;
-            default -> new MqttConnectException("Connection failed", cause);
-        };
+        MqttConnectException attemptFailure = cause == null
+                // Only a requested disconnect or close ends without a cause.
+                ? new MqttConnectException("Connection request withdrawn")
+                : attemptFailure(cause);
         if (refusal != null && stop) {
             attemptFailure.addSuppressed(refusal);
         }
@@ -1466,6 +1999,26 @@ final class SessionCore {
                 discardSession();
             }
         }
+    }
+
+    /// The cause of an ending as the application sees it: both listener notifications and
+    /// pending operations expose a violation that the client found as the same public
+    /// exception.
+    private static Throwable published(Throwable cause) {
+        return cause instanceof PacketDecodeException violation
+                ? new MqttProtocolException(
+                        requireNonNull(violation.getMessage()),
+                        violation.reasonCode(),
+                        violation
+                )
+                : cause;
+    }
+
+    /// The exception with which an attempt fails for `cause`.
+    private static MqttConnectException attemptFailure(Throwable cause) {
+        return cause instanceof MqttConnectException failure
+                ? failure
+                : new MqttConnectException("Connection failed", cause);
     }
 
     private boolean endConnection(
@@ -1491,7 +2044,7 @@ final class SessionCore {
         }
         boolean retry = reason == EndReason.CONNECTION_FAILURE
                 && !shutdownRequested
-                && request.retries(cause);
+                && request.retries(cause, ended.reported != null);
         boolean permanent = reason == EndReason.CLIENT_CLOSE;
         Duration delay = null;
         if (retry) {
@@ -1562,21 +2115,30 @@ final class SessionCore {
         subscriptions.connectionEnded(permanent, cause);
         publications.connectionEnded(retry && !cleanStart, pendingFailure);
         receptions.connectionEnded();
+        Reauthentication renewing = ended.renewing;
+        if (renewing != null) {
+            // A re-authentication ends with its connection; no later connection takes it up.
+            port.cancelCalls(renewing);
+            port.complete(renewing.operation, null, pendingFailure);
+        }
         if (connecting != null) {
-            if (!credentialsReady) {
-                port.cancelCredentials(connecting);
+            if (!credentialsReady || authenticates) {
+                port.cancelCalls(connecting);
             }
             connecting = null;
             attemptCredentials = null;
+            attemptAuthentication = null;
+            calling = null;
         }
         if (!retry) {
             completeConnections(null, attemptFailure);
         }
         // A disconnect requested during an attempt that established no connection is satisfied,
         // unless the broker accepted the connection and its DISCONNECT was not written: the
-        // broker may then publish the connection's Will.
-        @Nullable Throwable disconnectFailure =
-                ended.ack != null || ended.abandoned || permanent ? pendingFailure : null;
+        // broker may then publish the connection's Will. That holds too for a connection that
+        // ends while the application has yet to accept it, which a stop closes at once.
+        boolean accepted = ended.ack != null || ended.accepting != null || ended.abandoned;
+        @Nullable Throwable disconnectFailure = accepted || permanent ? pendingFailure : null;
         completeDisconnections(completions(request.takeDisconnections(), disconnectFailure));
     }
 
@@ -1586,12 +2148,20 @@ final class SessionCore {
         }
     }
 
+    /// Ends the receptions of the session and, with a new session number, their deliveries:
+    /// whatever the application does with one from now on counts for nothing, be it an
+    /// acknowledgement or a failure that would stop the client, and even if it was on its way
+    /// to the core before this.
+    private void endReceptions() {
+        receptions.sessionDiscarded();
+        port.sessionChanged(++sessionNumber);
+    }
+
     private void discardSession() {
         publications.sessionDiscarded();
-        receptions.sessionDiscarded();
+        endReceptions();
         boolean established = session.established;
         session = new Session();
-        port.sessionChanged(++sessionNumber);
         // Every clean connection starts and discards a session; only persistent ones are news.
         if (established && !cleanStart) {
             log.info("Discarded session for {}", clientId);
@@ -1756,9 +2326,26 @@ final class SessionCore {
         int topicAliasMaximum;
         // Set with the CONNACK: what the tokens of this connection's receptions share.
         @Nullable Origin origin;
-        // Set when the client found this violation in what an MQTT 5.0 broker sent, and writes
-        // DISCONNECT with its reason code before closing. It decides how the connection ends.
-        @Nullable PacketDecodeException violation;
+        // Set when the client writes a DISCONNECT that tells an MQTT 5.0 broker why it ends the
+        // connection, before closing: the violation that it found in what the broker sent, or
+        // the failure of the application's re-authentication. It decides how the connection
+        // ends.
+        @Nullable Throwable reported;
+        // The re-authentication of this connection that the core goes on with: from the
+        // reauthenticate() call that it takes up until it completes or fails that call, which
+        // it does with the connection at the latest.
+        @Nullable Reauthentication renewing;
+        // The re-authentication that the core ended last while this connection went on. The
+        // future of its call completes later, and it counts as under way until then.
+        @Nullable Reauthentication renewed;
+        // The call of the application's authentication that the re-authentication waits for.
+        // Null while it waits for an AUTH of the broker's, and once the connection writes
+        // DISCONNECT, from when the re-authentication goes on no more.
+        @Nullable AuthenticationCall renewalCall;
+        // Whether the re-authentication waits for an AUTH of the broker's: from when the client
+        // hands its own AUTH to the send until the broker's next AUTH arrives. A connection that
+        // writes DISCONNECT reads no more packets, so nothing clears it then.
+        boolean awaitingAuth;
         long stableDeadline;
         long pingTicket;
         long disconnectTicket;
@@ -1778,6 +2365,13 @@ final class SessionCore {
         // the attempt waits for the connection to end before it opens the next one.
         boolean closing;
         @Nullable MqttConnectException sessionRefusal;
+        // Set with the CONNACK that accepts this connection: what the DISCONNECT carries with
+        // which a hand-off gives the connection up, or null if the broker takes none.
+        @Nullable Properties leaving;
+        // For a client with an Authentication Method: set from the CONNACK that accepts the
+        // connection until the application has accepted it too, or the attempt hands the
+        // connection off.
+        @Nullable Acceptance accepting;
         final ResponseDeadlines responses;
         // This connection's place in its attempt. Ending a connection replaces it with a first
         // connection, so every attempt starts with one.
@@ -1789,9 +2383,59 @@ final class SessionCore {
         }
     }
 
-    // State owned by one session. A CONNACK that starts a session without Session Present,
-    // permanent closure, or the end of a nonpersistent connection replaces it. SUBSCRIBE and
-    // UNSUBSCRIBE borrow its identifiers only until their connection ends.
+    // A CONNACK that accepted a connection, which the application's authentication has yet to
+    // accept too, and what the connection receives meanwhile. Once the application has accepted
+    // it, the connection is established as the CONNACK describes and takes what it received, in
+    // order. The reader stops with the CONNACK where the transport can stop, so what arrives is
+    // what the transport had begun to hand over; another transport hands over what the broker
+    // sends, up to the room that the mailbox has for received packets, which the packets leave
+    // as the actor takes them out.
+    private static final class Acceptance {
+
+        final Outcome.Established established;
+
+        final ArrayDeque<Held> held = new ArrayDeque<>();
+
+        // The room for QoS 0 publications, which are dropped without it, and for the other
+        // packets: the mailbox counts the two apart, so that neither takes the other's.
+        final Room atMostOnce = new Room();
+
+        final Room others = new Room();
+
+        // Why the transport closed, if it has. Nothing arrives after it.
+        @Nullable Throwable closed;
+
+        Acceptance(Outcome.Established established) {
+            this.established = established;
+        }
+    }
+
+    // A received packet that waits for its connection to be established, with what it arrived
+    // with: the bytes that it counts as, and the time of a PUBLISH's arrival.
+    private record Held(Packet packet, int bytes, long receivedAt) {}
+
+    // The room that held packets of one kind take, in number and in bytes.
+    private static final class Room {
+
+        private int count;
+
+        private long bytes;
+
+        // Takes room for a packet of `size` bytes if `byteLimit` and the number of packets that
+        // the mailbox admits leave some, and returns whether it did.
+        boolean take(int size, long byteLimit) {
+            if (count >= ClientActor.MAILBOX_INCOMING_LIMIT || size > byteLimit - bytes) {
+                return false;
+            }
+            count++;
+            bytes += size;
+            return true;
+        }
+    }
+
+    // State owned by one session. The establishment of a connection whose CONNACK had no
+    // Session Present, permanent closure, or the end of a nonpersistent connection replaces it.
+    // SUBSCRIBE and UNSUBSCRIBE borrow its identifiers only until their connection ends.
     private static final class Session {
 
         final PacketIds packetIds = new PacketIds();

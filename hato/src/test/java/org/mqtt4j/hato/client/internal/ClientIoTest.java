@@ -48,6 +48,8 @@ import org.mqtt4j.hato.internal.log.Log;
 import org.mqtt4j.hato.internal.protocol.Packet;
 import org.mqtt4j.hato.internal.protocol.PacketCodec;
 import org.mqtt4j.hato.internal.protocol.Properties;
+import org.mqtt4j.hato.internal.protocol.Property;
+import org.mqtt4j.hato.internal.protocol.PropertyId;
 import org.mqtt4j.hato.internal.protocol.TopicCache;
 
 import static java.util.Objects.requireNonNull;
@@ -92,7 +94,7 @@ class ClientIoTest {
             MqttMessageAccess::payloadArray
     );
 
-    // The I/Os that the tests of batched writes make.
+    // The I/Os that tests make for themselves: those of batched writes and those of MQTT 5.0.
     private final List<ClientIo> batching = new ArrayList<>();
 
     @AfterEach
@@ -219,6 +221,28 @@ class ClientIoTest {
     }
 
     /// An I/O that writes the sends waiting together in one write, as the client's does.
+    // An I/O like the tests' own that speaks MQTT 5.0, in which a client can send AUTH.
+    private ClientIo mqtt5() {
+        var io = new ClientIo(
+                URI.create("mqtt://localhost"),
+                "io-test",
+                16 * 1024 * 1024,
+                128,
+                0,
+                _ -> {
+                    var transport = new SingleWriteTransport();
+                    transports.add(transport);
+                    return transport;
+                },
+                CoreThreads.virtual(),
+                events,
+                PacketCodec.of(MqttVersion.V5),
+                MqttMessageAccess::payloadArray
+        );
+        batching.add(io);
+        return io;
+    }
+
     private ClientIo batching() {
         var io = new ClientIo(
                 URI.create("mqtt://localhost"),
@@ -414,17 +438,34 @@ class ClientIoTest {
     }
 
     @Test
+    void an_auth_keeps_its_reservation_when_regular_operations_fill_the_queue() {
+        // Arrange: an MQTT 5.0 connection whose regular sends wait behind its first write.
+        ClientIo io = mqtt5();
+        io.open(1, Duration.ofSeconds(30));
+        for (int i = 1; i <= 128; i++) {
+            assertThat(io.send(1, i, subscribe(), null)).isEqualTo(ACCEPTED);
+        }
+
+        // Act & Assert
+        assertThat(io.send(1, 129, publish(), null)).isEqualTo(FULL);
+        assertThat(io.send(1, 130, auth(), null)).isEqualTo(ACCEPTED);
+    }
+
+    @Test
     void pubacks_leave_capacity_for_connection_control_without_reordering_writes() {
-        // Arrange
-        SingleWriteTransport transport = open(1);
+        // Arrange: an MQTT 5.0 connection, whose control packets can include an AUTH.
+        ClientIo sut = mqtt5();
+        sut.open(1, Duration.ofSeconds(30));
+        SingleWriteTransport transport = transports.getLast();
         var acknowledgement = new Packet.PubAck(1, ReasonCode.SUCCESS, EMPTY);
-        for (int i = 1; i <= 14; i++) {
+        for (int i = 1; i <= 13; i++) {
             assertThat(sut.send(1, i, acknowledgement, null)).isEqualTo(ACCEPTED);
         }
 
         // Act
-        assertThat(sut.send(1, 15, acknowledgement, null)).isEqualTo(FULL);
-        assertThat(sut.send(1, 16, new Packet.PingReq(), null)).isEqualTo(ACCEPTED);
+        assertThat(sut.send(1, 14, acknowledgement, null)).isEqualTo(FULL);
+        assertThat(sut.send(1, 15, new Packet.PingReq(), null)).isEqualTo(ACCEPTED);
+        assertThat(sut.send(1, 16, auth(), null)).isEqualTo(ACCEPTED);
         assertThat(sut.send(1, 17, new Packet.Disconnect(ReasonCode.SUCCESS, EMPTY), null))
                 .isEqualTo(ACCEPTED);
         assertThat(sut.send(1, 18, acknowledgement, null)).isEqualTo(FULL);
@@ -435,7 +476,7 @@ class ClientIoTest {
         // Assert
         await().untilAsserted(() -> assertThat(events.tickets).hasSize(16));
         assertThat(transport.attempts).containsExactlyElementsOf(
-                LongStream.rangeClosed(1, 17).filter(ticket -> ticket != 15).boxed().toList()
+                LongStream.rangeClosed(1, 17).filter(ticket -> ticket != 14).boxed().toList()
         );
         assertThat(events.ends).isEmpty();
         assertThat(events.failures).isEmpty();
@@ -495,7 +536,7 @@ class ClientIoTest {
         old.awaitActive();
         sut.close();
         SingleWriteTransport current = open(2);
-        for (int i = 2; i <= 14; i++) {
+        for (int i = 2; i <= 13; i++) {
             assertThat(sut.send(2, i, acknowledgement, null)).isEqualTo(ACCEPTED);
         }
         current.awaitActive();
@@ -1428,7 +1469,7 @@ class ClientIoTest {
             assertThat(events.written).containsExactlyElementsOf(written);
             assertThat(events.tickets).isEmpty();
             assertThat(events.capacityGenerations).isEmpty();
-            for (int i = 2; i <= 14; i++) {
+            for (int i = 2; i <= 13; i++) {
                 assertThat(sut.send(1, i, acknowledgement, null)).isEqualTo(ACCEPTED);
             }
             assertThat(sut.send(1, 15, acknowledgement, null)).isEqualTo(FULL);
@@ -1642,6 +1683,15 @@ class ClientIoTest {
         );
     }
 
+    private static Packet.Auth auth() {
+        return new Packet.Auth(
+                ReasonCode.RE_AUTHENTICATE,
+                new Properties(List.of(
+                        new Property.StringValue(PropertyId.AUTHENTICATION_METHOD, "METHOD")
+                ))
+        );
+    }
+
     private static Packet.Subscribe subscribe() {
         return new Packet.Subscribe(
                 1,
@@ -1668,10 +1718,10 @@ class ClientIoTest {
                 Arguments.of(new Packet.Connect(
                         "client", MqttVersion.V3_1_1, true, 60, null, null, null, EMPTY
                 ), 16),
-                Arguments.of(new Packet.PubAck(1, ReasonCode.SUCCESS, EMPTY), 14),
-                Arguments.of(new Packet.PubRec(1, ReasonCode.SUCCESS, EMPTY), 14),
-                Arguments.of(new Packet.PubRel(1, ReasonCode.SUCCESS, EMPTY), 14),
-                Arguments.of(new Packet.PubComp(1, ReasonCode.SUCCESS, EMPTY), 14),
+                Arguments.of(new Packet.PubAck(1, ReasonCode.SUCCESS, EMPTY), 13),
+                Arguments.of(new Packet.PubRec(1, ReasonCode.SUCCESS, EMPTY), 13),
+                Arguments.of(new Packet.PubRel(1, ReasonCode.SUCCESS, EMPTY), 13),
+                Arguments.of(new Packet.PubComp(1, ReasonCode.SUCCESS, EMPTY), 13),
                 Arguments.of(new Packet.PingReq(), 16),
                 Arguments.of(new Packet.Disconnect(ReasonCode.SUCCESS, EMPTY), 16)
         );

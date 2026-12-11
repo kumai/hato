@@ -11,7 +11,9 @@ import java.nio.channels.ServerSocketChannel;
 import java.nio.channels.SocketChannel;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
@@ -32,6 +34,7 @@ import org.mqtt4j.hato.ReasonCode;
 import org.mqtt4j.hato.Topic;
 import org.mqtt4j.hato.broker.Authenticator;
 import org.mqtt4j.hato.broker.BrokerListener;
+import org.mqtt4j.hato.broker.EnhancedAuthenticator;
 import org.mqtt4j.hato.broker.MqttBroker;
 import org.mqtt4j.hato.internal.concurrent.Timer;
 import org.mqtt4j.hato.internal.concurrent.TimerService;
@@ -256,11 +259,14 @@ public final class BrokerServer implements AutoCloseable {
             // The parts whose ends end the broker: the accepting thread, the selectors, the loop
             // of the in-process connections, the actor pool, the two threads that call the
             // listener, if there is one, the pool that calls the authenticator, if there is
-            // one, and the threads of the TLS handshakes, if there is a TLS listener.
+            // one, the threads that call the enhanced authenticators, if there are any, those
+            // for the clients that connect and those for the clients that authenticate again,
+            // and the threads of the TLS handshakes, if there is a TLS listener.
             int parts = 3
                     + settings.selectors()
                     + ((settings.listener() == null) ? 0 : 2)
                     + ((settings.authenticator() == null) ? 0 : 1)
+                    + (settings.enhancedAuthenticators().isEmpty() ? 0 : 2)
                     + ((secure == null) ? 0 : 1);
             var termination = new Termination(parts, port);
             routing = new Routing(
@@ -413,6 +419,11 @@ public final class BrokerServer implements AutoCloseable {
         private boolean recordActivity;
 
         private @Nullable Authenticator authenticator;
+
+        // The application's enhanced authenticators by their Authentication Methods.
+        private final Map<String, EnhancedAuthenticator> enhancedAuthenticators = new HashMap<>();
+
+        private boolean anonymousAllowed;
 
         private Duration authenticationTimeout = AUTHENTICATION_TIMEOUT;
 
@@ -595,6 +606,24 @@ public final class BrokerServer implements AutoCloseable {
 
         public Builder authenticator(Authenticator value) {
             authenticator = requireNonNull(value, "authenticator must not be null");
+            return this;
+        }
+
+        /// Has `value` authenticate the clients whose CONNECT names the Authentication Method
+        /// `method`, in place of the enhanced authenticator that the method had, if it had one.
+        public Builder enhancedAuthenticator(String method, EnhancedAuthenticator value) {
+            enhancedAuthenticators.put(
+                    requireNonNull(method, "method must not be null"),
+                    requireNonNull(value, "enhancedAuthenticator must not be null")
+            );
+            return this;
+        }
+
+        /// Lets a broker that has enhanced authenticators and no authenticator accept the
+        /// clients whose CONNECT names no Authentication Method. Any other broker accepts or
+        /// decides on them as it does without this.
+        public Builder allowAnonymous() {
+            anonymousAllowed = true;
             return this;
         }
 
@@ -782,6 +811,9 @@ public final class BrokerServer implements AutoCloseable {
                     listener,
                     recordActivity,
                     authenticator,
+                    // Each broker keeps the authenticators that the builder had as it started.
+                    Map.copyOf(enhancedAuthenticators),
+                    anonymousAllowed,
                     authenticationTimeout.toNanos(),
                     maxAuthentications,
                     maxTlsTasks,
@@ -1360,6 +1392,15 @@ public final class BrokerServer implements AutoCloseable {
                 // asks them to return; the broker's end waits until they have.
                 authentications.shutdownNow();
             }
+            AuthenticationSteps initialAuthentications = routing.initialAuthentications;
+            if (initialAuthentications != null) {
+                // The same goes for the steps of the enhanced authenticators.
+                initialAuthentications.shutdownNow();
+            }
+            AuthenticationSteps reauthentications = routing.reauthentications;
+            if (reauthentications != null) {
+                reauthentications.shutdownNow();
+            }
             TlsListener listener = tls;
             if (listener != null) {
                 listener.close();
@@ -1557,6 +1598,16 @@ public final class BrokerServer implements AutoCloseable {
     // subscriptions, as one that is cleared does, waits for, for tests.
     void holdingIndex(Runnable whileHeld) {
         routing.holdingIndex(whileHeld);
+    }
+
+    // How many steps of the enhanced authenticators wait for a thread, for tests.
+    int waitingSteps() {
+        return requireNonNull(routing.initialAuthentications, "threads for the steps").waiting();
+    }
+
+    // How many steps of re-authentications wait for a thread, for tests.
+    int waitingRenewals() {
+        return requireNonNull(routing.reauthentications, "threads for the steps").waiting();
     }
 
     /// What the broker counts, for MqttBroker.stats(). Once the broker has ended, it holds

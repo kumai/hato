@@ -25,6 +25,7 @@ import org.mqtt4j.hato.client.internal.CoreThreads;
 import org.mqtt4j.hato.client.internal.DefaultTimerScheduler;
 import org.mqtt4j.hato.client.internal.InprocTransport;
 import org.mqtt4j.hato.client.internal.MessageProperties;
+import org.mqtt4j.hato.client.internal.RegisteredAuthentication;
 import org.mqtt4j.hato.client.internal.TcpTransport;
 import org.mqtt4j.hato.client.internal.WebSocketTransports;
 import org.mqtt4j.hato.internal.inproc.InprocBrokers;
@@ -124,6 +125,8 @@ public final class MqttClientBuilder {
     private @Nullable Consumer<SSLParameters> sslParameters;
 
     private @Nullable Supplier<MqttCredentials> credentials;
+
+    private @Nullable RegisteredAuthentication authentication;
 
     private @Nullable MqttMessage will;
 
@@ -362,13 +365,14 @@ public final class MqttClientBuilder {
     /// that attempt with [MqttConnectException]. A later attempt evaluates the supplier again.
     /// The supplier is not evaluated during [#build()].
     ///
-    /// The client authenticates only with these credentials and TLS: it does not implement MQTT
-    /// 5.0 enhanced authentication and sends no Authentication Method. A broker that requires
-    /// enhanced authentication refuses the connection. When it refuses with
+    /// Without [#enhancedAuthentication(String, EnhancedAuthentication)], the client
+    /// authenticates only with these credentials and TLS, and sends no Authentication Method. A
+    /// broker that requires enhanced authentication refuses the connection. When it refuses with
     /// [ReasonCode#BAD_AUTHENTICATION_METHOD], the client does not reconnect; when it refuses
     /// with [ReasonCode#NOT_AUTHORIZED], the client reconnects and evaluates the supplier again.
     /// A broker that still sends an AUTH packet, or an Authentication Method in CONNACK, breaks
-    /// the protocol: the attempt or the connection ends with [MqttProtocolException].
+    /// the protocol: the attempt fails with [MqttConnectException], or the established
+    /// connection ends, with [MqttProtocolException] as the cause.
     ///
     /// @param value
     ///   the credentials supplier
@@ -376,6 +380,42 @@ public final class MqttClientBuilder {
     ///   this builder
     public MqttClientBuilder credentials(Supplier<MqttCredentials> value) {
         credentials = requireNonNull(value, "credentials");
+        return this;
+    }
+
+    /// Has `value` authenticate the client with the Authentication Method `method` of MQTT 5.0;
+    /// see [EnhancedAuthentication]. A client has one method: a later call replaces the earlier
+    /// one. The default is none. A client may have [#credentials(Supplier)] as well, and then
+    /// evaluates them first; its CONNECT carries both.
+    ///
+    /// A broker that does not know the method refuses the connection with
+    /// [ReasonCode#BAD_AUTHENTICATION_METHOD], after which the client does not reconnect.
+    /// MQTT 3.1.1 has no enhanced authentication, so [#build()] refuses the method together
+    /// with [MqttVersion#V3_1_1].
+    ///
+    /// @param method
+    ///   the Authentication Method: a nonempty MQTT UTF-8 string of at most 65535 bytes, without
+    ///   a control character or a noncharacter (see [MqttPublisher#publish(MqttMessage)])
+    /// @param value
+    ///   what authenticates the client with `method`
+    /// @return
+    ///   this builder
+    /// @throws IllegalArgumentException
+    ///   if `method` is empty, contains U+0000, a control character, a noncharacter, or an
+    ///   unpaired surrogate, or exceeds 65535 bytes in UTF-8
+    public MqttClientBuilder enhancedAuthentication(String method, EnhancedAuthentication value) {
+        requireNonNull(method, "method");
+        requireNonNull(value, "enhancedAuthentication");
+        MqttString.validate(method);
+        if (method.isEmpty()) {
+            throw new IllegalArgumentException("Authentication method must not be empty");
+        }
+        if (MqttString.hasDisallowedCodePoint(method)) {
+            throw new IllegalArgumentException(
+                    "Authentication method contains a control character or a noncharacter"
+            );
+        }
+        authentication = new RegisteredAuthentication(method, value);
         return this;
     }
 
@@ -460,9 +500,12 @@ public final class MqttClientBuilder {
 
     /// Deadline for establishing each connection: credentials, which an attempt evaluates before
     /// its first connection, transport establishment (including any TLS handshake), and
-    /// CONNACK. Also bounds each DISCONNECT write. An MQTT 3.1.1 attempt that replaces a broker
-    /// session, as [MqttClient#connect()] describes, applies it to each of its connections and
-    /// DISCONNECT writes, so it can take several times this duration.
+    /// CONNACK. With an [EnhancedAuthentication], it covers the calls of the authentication and
+    /// the AUTH packets as well, up to the call that accepts the CONNACK, and an AUTH packet
+    /// from the broker does not extend it. Also bounds each DISCONNECT write. An MQTT 3.1.1
+    /// attempt that replaces a broker session, as [MqttClient#connect()] describes, applies it
+    /// to each of its connections and DISCONNECT writes, so it can take several times this
+    /// duration.
     /// Defaults to 30 seconds. Must be positive and no greater than 2147483647 milliseconds.
     ///
     /// @param value
@@ -475,14 +518,15 @@ public final class MqttClientBuilder {
         return this;
     }
 
-    /// How long the broker may take to answer SUBSCRIBE, UNSUBSCRIBE, and each stage of a QoS 1
-    /// or QoS 2 publication, measured from the completed write of the packet that needs the
-    /// answer. Expiry ends the connection with [java.util.concurrent.TimeoutException] as its
-    /// cause, and the reconnect policy applies as after other connection failures. The next
-    /// connection repeats an unanswered publication stage when it resumes a persistent session,
-    /// and an unanswered SUBSCRIBE in either kind of session. Other responses and PINGRESP do
-    /// not extend the deadline, and keep-alive does not change it, even when disabled.
-    /// Defaults to 60 seconds. Must be positive and no greater than 2147483647 milliseconds.
+    /// How long the broker may take to answer SUBSCRIBE, UNSUBSCRIBE, each stage of a QoS 1 or
+    /// QoS 2 publication, and each AUTH of a re-authentication, measured from the completed
+    /// write of the packet that needs the answer. Expiry ends the connection with
+    /// [java.util.concurrent.TimeoutException] as its cause, and the reconnect policy applies as
+    /// after other connection failures. The next connection repeats an unanswered publication
+    /// stage when it resumes a persistent session, and an unanswered SUBSCRIBE in either kind of
+    /// session. Other responses and PINGRESP do not extend the deadline, and keep-alive does not
+    /// change it, even when disabled. Defaults to 60 seconds. Must be positive and no greater
+    /// than 2147483647 milliseconds.
     ///
     /// @param value
     ///   how long the broker may take to answer
@@ -709,7 +753,7 @@ public final class MqttClientBuilder {
     ///   factory, a persistent session has no explicit client id, a session file has no
     ///   persistent session or no existing directory, the Will's properties exceed 65535 bytes
     ///   with the Will delay, the Will delay is positive without a Will, or MQTT 3.1.1 is chosen
-    ///   with Will properties or a positive Will delay
+    ///   with Will properties, a positive Will delay, or enhanced authentication
     public MqttClient build() {
         URI endpoint = server;
         if (endpoint == null) {
@@ -727,6 +771,9 @@ public final class MqttClientBuilder {
         }
         if (!willDelay.isZero() && will == null) {
             throw new IllegalArgumentException("A Will delay needs a Will");
+        }
+        if (authentication != null && version == MqttVersion.V3_1_1) {
+            throw new IllegalArgumentException("MQTT 3.1.1 cannot carry enhanced authentication");
         }
         // The CONNECT form checks the payload limit here, before the client starts any thread.
         Packet.Will connectWill = (will == null) ? null : connectWill(will);
@@ -794,6 +841,7 @@ public final class MqttClientBuilder {
                     sessionExpiry,
                     file,
                     credentials,
+                    authentication,
                     connectWill,
                     reconnectPolicy.backoff(),
                     reconnectPolicy.rules(),

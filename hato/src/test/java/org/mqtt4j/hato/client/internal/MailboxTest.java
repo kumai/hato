@@ -187,6 +187,77 @@ class MailboxTest {
     }
 
     @Test
+    void a_stopped_reader_resumes_only_when_it_is_told_to_read_on() throws Exception {
+        // Arrange: received packets have paused the reader, which the client then stops.
+        var sut = new Mailbox(1, 10, 256, 8, 800, 1);
+        var incoming = new Mailbox.Event(1, () -> { }, Mailbox.Kind.INCOMING, 1);
+        sut.activate(1);
+        for (int i = 0; i < 4; i++) {
+            sut.offer(incoming);
+        }
+        assertThat(sut.pauseDue(1)).isTrue();
+        sut.stopReading();
+
+        // Act & Assert: the pacing does not resume the reader, however few packets wait.
+        for (int i = 0; i < 4; i++) {
+            sut.take(() -> false);
+        }
+        assertThat(sut.resumeDue()).isFalse();
+
+        // Act & Assert: reading on resumes it, once, and the pacing starts afresh.
+        assertThat(sut.readOn()).isTrue();
+        assertThat(sut.readOn()).isFalse();
+        assertThat(sut.resumeDue()).isFalse();
+        for (int i = 0; i < 4; i++) {
+            sut.offer(incoming);
+        }
+        assertThat(sut.pauseDue(1)).isTrue();
+        for (int i = 0; i < 4; i++) {
+            sut.take(() -> false);
+        }
+        assertThat(sut.resumeDue()).isTrue();
+    }
+
+    @Test
+    void a_reader_that_was_not_stopped_has_nothing_to_read_on_for() throws Exception {
+        // Arrange: received packets have paused the reader.
+        var sut = new Mailbox(1, 10, 256, 8, 800, 1);
+        var incoming = new Mailbox.Event(1, () -> { }, Mailbox.Kind.INCOMING, 1);
+        sut.activate(1);
+        for (int i = 0; i < 4; i++) {
+            sut.offer(incoming);
+        }
+        assertThat(sut.pauseDue(1)).isTrue();
+
+        // Act & Assert: the pause stays the pacing's.
+        assertThat(sut.readOn()).isFalse();
+        assertThat(sut.pauseDue(1)).isFalse();
+    }
+
+    @Test
+    void a_new_connection_reads_though_its_predecessors_reader_was_stopped() throws Exception {
+        // Arrange
+        var sut = new Mailbox(1, 10, 256, 8, 800, 1);
+        sut.activate(1);
+        sut.stopReading();
+
+        // Act
+        sut.discard(1);
+        sut.activate(2);
+        for (int i = 0; i < 4; i++) {
+            sut.offer(new Mailbox.Event(2, () -> { }, Mailbox.Kind.INCOMING, 1));
+        }
+        assertThat(sut.pauseDue(2)).isTrue();
+        for (int i = 0; i < 4; i++) {
+            sut.take(() -> false);
+        }
+
+        // Assert: the pacing resumes the new reader, and nothing is left to read on for.
+        assertThat(sut.resumeDue()).isTrue();
+        assertThat(sut.readOn()).isFalse();
+    }
+
+    @Test
     void qos_0_publications_and_other_incoming_packets_have_independent_capacity_in_one_fifo()
             throws Exception {
         // Arrange

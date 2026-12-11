@@ -561,6 +561,33 @@ class ReconnectionTest {
     }
 
     @Test
+    void a_connack_that_starts_a_session_voids_the_handler_failures_of_deliveries_before_it() {
+        // Arrange: a handler still runs for a QoS 1 delivery of the connection that ended. The
+        // broker lost the session, and its CONNACK, which breaks the protocol, started another,
+        // so the client waits to connect again.
+        SessionCore sut = core(MqttVersion.V5, false);
+        sut.connect(attempt(1), 0);
+        connected(sut, 1, 0);
+        var delivery = new DeliveryToken(
+                new Origin(sut.sessionNumber(), 1, 1),
+                1,
+                DeliveryToken.UNTIMED
+        );
+        sut.failed(1, new IOException("lost"));
+        sut.timer(0, RECONNECT, 0);
+        sut.opened(2);
+        sut.received(2, startingWithUnannouncedMethod(), 0, 4);
+        int ends = port.ends.size();
+
+        // Act: the handler fails for a publication that the broker's session does not know.
+        sut.deliveryFailed(delivery, new IllegalStateException("handler"));
+
+        // Assert: the client goes on connecting.
+        assertThat(sut.state()).isEqualTo(RECONNECT_WAIT);
+        assertThat(port.ends).hasSize(ends);
+    }
+
+    @Test
     void a_handler_failure_cancels_waiting_and_active_automatic_attempts() {
         // Arrange
         SessionCore sut = core(false);
@@ -774,6 +801,34 @@ class ReconnectionTest {
         assertThat(requireNonNull(port.results.get(2L)).failure()).isNull();
     }
 
+    @Test
+    void a_held_publication_survives_a_connack_that_starts_a_session_and_breaks_the_protocol() {
+        // Arrange: the broker lost the session, and its CONNACK, which breaks the protocol,
+        // started another.
+        SessionCore sut = core(MqttVersion.V5, false);
+        sut.connect(attempt(1), 0);
+        connected(sut, 1, 0);
+        sut.publish(2, message(Qos.AT_LEAST_ONCE));
+        int id = port.accepted.getLast().packetId();
+        sut.failed(1, new IOException("lost"));
+        sut.timer(0, RECONNECT, 3);
+        sut.opened(2);
+        sut.received(2, startingWithUnannouncedMethod(), 3, 4);
+        assertThat(port.results).doesNotContainKey(2L);
+
+        // Act: the broker kept the session that it started, and continues it.
+        sut.timer(0, RECONNECT, 10);
+        sut.opened(3);
+        sut.received(3, new Packet.ConnAck(true, ReasonCode.SUCCESS, EMPTY), 10, 4);
+        sut.received(3, new Packet.PubAck(id, ReasonCode.SUCCESS, EMPTY), 10, 4);
+
+        // Assert: the client sent the publication again, on the connection that continues the
+        // session, and the answer completes it.
+        assertThat(port.accepted.getLast().generation()).isEqualTo(3);
+        assertThat(port.accepted.getLast().packetId()).isEqualTo(id);
+        assertThat(requireNonNull(port.results.get(2L)).failure()).isNull();
+    }
+
     @ParameterizedTest(name = "{0}")
     @MethodSource("waysToGiveUp")
     void every_way_of_giving_up_a_reconnection_fails_the_held_publication(GiveUp ending) {
@@ -962,6 +1017,19 @@ class ReconnectionTest {
     private static void connected(SessionCore sut, long generation, long now) {
         sut.opened(generation);
         sut.received(generation, new Packet.ConnAck(false, ReasonCode.SUCCESS, EMPTY), now, 4);
+    }
+
+    /// A CONNACK that starts a session and names an Authentication Method, which the client had
+    /// not announced: the client ends the connection for the breach, and connects again.
+    private static Packet.ConnAck startingWithUnannouncedMethod() {
+        return new Packet.ConnAck(
+                false,
+                ReasonCode.SUCCESS,
+                properties(new Property.StringValue(
+                        PropertyId.AUTHENTICATION_METHOD,
+                        "SCRAM-SHA-256"
+                ))
+        );
     }
 
     /// One way to give up a waiting reconnection, named for the test display.

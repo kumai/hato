@@ -34,6 +34,8 @@ public interface MqttDelivery {
     /// QoS 0, other acknowledgement modes, and calls after the receiving session ends have no
     /// effect. In a continued session, a call after connection loss records completion; the
     /// acknowledgement waits for the broker to retransmit that message on the new connection.
+    /// The receiving session ends as well with a successful CONNACK that reports a new session
+    /// of the broker, even if its connection is not established; see [MqttClient#connect()].
     /// A failure of this delivery's handler before this call, even while disconnected, stops
     /// the client under [FailurePolicy#STOP], which voids later calls, or acknowledges the
     /// delivery under [FailurePolicy#SKIP]. A failure after this call keeps the acknowledgement.

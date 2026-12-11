@@ -28,9 +28,10 @@ import org.mqtt4j.hato.Topic;
 /// is cleared before the next call.
 public interface BrokerListener {
 
-    /// Called when the broker has accepted a client, after the [Authenticator], if any, has
-    /// accepted it, once the broker has queued its CONNACK. A connection that the broker refuses
-    /// is not reported.
+    /// Called when the broker has accepted a client, after its [Authenticator] or
+    /// [EnhancedAuthenticator], if any, has accepted it. The call tells of the broker's
+    /// acceptance, not that the client has received its CONNACK. A connection that the broker
+    /// refuses is not reported.
     ///
     /// @param connection
     ///   the client's connection, which the notification of its end carries again
@@ -120,8 +121,9 @@ public interface BrokerListener {
         }
 
         /// The certificate chain that the client presented in its TLS handshake, the client's own
-        /// certificate first: the chain that the [Authenticator], if the broker has one, received
-        /// in [Authenticator.Request#clientCertificates()]. Nothing checks the chain again while
+        /// certificate first: the chain that the [Authenticator] or the [EnhancedAuthenticator]
+        /// that decided on the client, if one did, received in
+        /// [Authenticator.Request#clientCertificates()]. Nothing checks the chain again while
         /// the connection lasts, so an application that ends the connections whose certificates
         /// expire or are revoked meanwhile does so with
         /// [MqttBroker#disconnect(BrokerListener.Connection)], which leaves a later connection of
@@ -155,11 +157,21 @@ public interface BrokerListener {
         APPLICATION,
 
         /// The client broke the protocol, or a limit that the broker set for it, such as the
-        /// largest packet that the broker takes, or made a request whose answer its own Maximum
-        /// Packet Size does not take.
+        /// largest packet that the broker takes or the time to answer as it authenticates again,
+        /// or made a request whose answer its own Maximum Packet Size does not take.
         PROTOCOL_ERROR,
 
-        /// The broker failed to handle the connection, and ended it alone.
-        BROKER_ERROR
+        /// The broker failed to handle the connection, and ended it alone. So it is when the
+        /// application's [EnhancedAuthenticator] fails as the client authenticates again, by a
+        /// call that throws or returns null.
+        BROKER_ERROR,
+
+        /// The client asked to authenticate again, and the application's
+        /// [EnhancedAuthenticator] refused it, or had given the connection no way to.
+        REAUTHENTICATION_REFUSED,
+
+        /// The time until which the client's authentication was valid came, as an
+        /// [EnhancedAuthenticator] can set it.
+        AUTHENTICATION_EXPIRED
     }
 }

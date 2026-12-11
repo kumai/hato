@@ -2167,10 +2167,10 @@ class ClientActorTest {
             }
             await().untilAsserted(() -> assertThat(scheduler.pendingTaskCount()).isEqualTo(1));
             scheduler.advance(Duration.ofSeconds(10));
-            // No write has completed yet: the replay holds the 14 acknowledgement slots of the
-            // reserved queue (16 less the 2 kept for control packets), so the PINGREQ must fit
-            // in those 2.
-            await().until(() -> ((ClientActor) sut).usage().sends() == 14 + 1 || !ends.isEmpty());
+            // No write has completed yet: the replay holds the 13 acknowledgement slots of the
+            // reserved queue (16 less the 3 kept for control packets), so the PINGREQ must fit
+            // in those 3.
+            await().until(() -> ((ClientActor) sut).usage().sends() == 13 + 1 || !ends.isEmpty());
             assertThat(ends).isEmpty();
             var written = new ArrayList<Packet>();
             while (written.size() < 64 + 20 + 1) {
@@ -9324,6 +9324,7 @@ class ClientActorTest {
                 packetCodec,
                 version,
                 cleanStart ? Duration.ZERO : Duration.ofHours(1),
+                null,
                 null,
                 null,
                 null,

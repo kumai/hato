@@ -126,7 +126,7 @@ public final class ConnectedClient {
         }
 
         /// {@return the publications of the client that the broker refused because their topics
-        /// are outside the scope that the [Authenticator] gave the client}
+        /// are outside the [Authenticator.Scope] of the client}
         public long refusedPublications() {
             return values.refusedPublications();
         }
@@ -145,7 +145,7 @@ public final class ConnectedClient {
         }
 
         /// {@return the subscriptions of the client that the broker refused because their
-        /// filters are outside the scope that the [Authenticator] gave the client}
+        /// filters are outside the [Authenticator.Scope] of the client}
         public long refusedSubscriptions() {
             return values.refusedSubscriptions();
         }

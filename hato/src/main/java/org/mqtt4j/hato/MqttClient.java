@@ -13,10 +13,11 @@ import org.mqtt4j.hato.internal.concurrent.ClassPreload;
 ///
 /// Operations report failure through their returned futures. Admission can fail immediately
 /// with [MqttCapacityException], or with [IllegalStateException] after the client is closed.
-/// One [#connect()] call and one [#disconnect()] call are admitted even while publications fill
-/// the operation capacity; further concurrent calls share that capacity. A publication too
-/// large for the client to send fails with [MqttPublicationRefusedException] without being sent,
-/// whatever maximum incoming packet size is configured.
+/// One [#connect()] call, one [#disconnect()] call, and one [#reauthenticate()] call are admitted
+/// even while publications fill the operation capacity; further concurrent calls share that
+/// capacity. A publication too large for the client to send fails with
+/// [MqttPublicationRefusedException] without being sent, whatever maximum incoming packet size
+/// is configured.
 /// Cancelling or completing a returned future does not cancel the underlying operation.
 /// Subscription registration returns its handle immediately, including while disconnected;
 /// [Subscription#established()] observes acceptance. See [MqttSubscriber] for synchronous
@@ -44,14 +45,15 @@ import org.mqtt4j.hato.internal.concurrent.ClassPreload;
 /// A returned future may already be complete; subsequently attached continuations follow the
 /// usual [CompletableFuture] execution rules and may run on the attaching application thread.
 ///
-/// Once a packet requiring SUBACK, UNSUBACK, PUBACK, PUBREC, or PUBCOMP has been written,
-/// its response must arrive within the
+/// Once a packet requiring SUBACK, UNSUBACK, PUBACK, PUBREC, or PUBCOMP has been written, or
+/// an AUTH of a [re-authentication][#reauthenticate()], its response must arrive within the
 /// [response timeout][MqttClientBuilder#responseTimeout(java.time.Duration)], 60 seconds by
-/// default. Each QoS 2 stage is timed separately; other responses and PINGRESP do not extend
-/// the deadline. Expiry ends the connection with [java.util.concurrent.TimeoutException] as
-/// its cause, even when keep-alive is disabled, and the client reconnects as after other
-/// connection failures. The next connection repeats an unanswered publication stage when it
-/// resumes a persistent session, and an unanswered SUBSCRIBE in either kind of session.
+/// default. Each QoS 2 stage is timed separately, as is each AUTH; other responses and PINGRESP
+/// do not extend the deadline. Expiry ends the connection with
+/// [java.util.concurrent.TimeoutException] as its cause, even when keep-alive is disabled, and
+/// the client reconnects as after other connection failures. The next connection repeats an
+/// unanswered publication stage when it resumes a persistent session, and an unanswered
+/// SUBSCRIBE in either kind of session.
 public interface MqttClient extends MqttPublisher, MqttSubscriber, AutoCloseable {
 
     /// Starts configuration without opening a connection.
@@ -66,7 +68,9 @@ public interface MqttClient extends MqttPublisher, MqttSubscriber, AutoCloseable
 
     /// Requests a connection and completes with the successful CONNACK that establishes it.
     /// The client keeps the request until [#disconnect()] or [#close()], and reconnects after
-    /// the connection ends as its [ReconnectPolicy] allows.
+    /// the connection ends as its [ReconnectPolicy] allows. A client with an
+    /// [EnhancedAuthentication] authenticates each attempt with it, and the connection is
+    /// established once the authentication has accepted that CONNACK.
     ///
     /// Without a connection or a standing request, this starts an attempt. A call during an
     /// attempt, or while the client waits to reconnect, joins the standing request: its future
@@ -100,6 +104,16 @@ public interface MqttClient extends MqttPublisher, MqttSubscriber, AutoCloseable
     /// A pull subscription also reports it through [PullSubscription#receive()].
     /// Registrations still awaiting their first SUBACK are sent after CONNACK as well.
     /// [Subscription#established()] can observe each subscription independently of this future.
+    ///
+    /// A successful CONNACK whose [ConnAck#sessionPresent()] is false tells that the broker has
+    /// begun a new session, also when its connection ends before it is established, as when an
+    /// [EnhancedAuthentication] does not accept that CONNACK. After such a connection, the
+    /// client keeps its local session, with the publications that are pending in it, but
+    /// nothing of what it was receiving: the next established connection sends the
+    /// subscriptions again, as for a new session, and takes every publication of the broker
+    /// for a new message, even when its CONNACK reports a session. A delivery that the
+    /// application holds from before that CONNACK is acknowledged no more; see
+    /// [MqttDelivery#ack()].
     ///
     /// Local session state is held in this client object's memory, so a new client object, for
     /// example after the application restarts, has none for a session that the broker kept,
@@ -164,16 +178,18 @@ public interface MqttClient extends MqttPublisher, MqttSubscriber, AutoCloseable
     ///
     /// With no connection or attempt, including while the client waits to reconnect, completes at
     /// once, or once the session is saved to a session file. During an attempt, waits for CONNACK
-    /// and, on success, sends DISCONNECT before closing. If the attempt ends without a connection,
-    /// for example because the broker refuses it, this completes normally. An attempt that is
-    /// replacing a broker session without local state, as [#connect()] describes, stops in the same
-    /// way at its current connection and opens no further one. The old session then remains on the
-    /// broker unless the broker accepts the connection that discards it, which this call does not
-    /// prevent once that connection has started; an attempt that stops at the connection that
-    /// starts the new session keeps that session, as any other attempt would. Concurrent calls
-    /// observe the same disconnection. If a connection that the broker accepted, including one that
-    /// such an attempt is closing, fails before its DISCONNECT is written, this fails with
-    /// [MqttConnectionLostException]. Its write deadline is the configured
+    /// and, on success, sends DISCONNECT before closing. The attempt's [EnhancedAuthentication],
+    /// if any, goes on until then, so the client may still call it after this call. If the
+    /// attempt ends without a connection, for example because the broker refuses it, this
+    /// completes normally. An attempt that is replacing a broker session without local state, as
+    /// [#connect()] describes, stops in the same way at its current connection and opens no
+    /// further one. The old session then remains on the broker unless the broker accepts the
+    /// connection that discards it, which this call does not prevent once that connection has
+    /// started; an attempt that stops at the connection that starts the new session keeps that
+    /// session, as any other attempt would. Concurrent calls observe the same disconnection. If
+    /// a connection that the broker accepted, including one that such an attempt is closing,
+    /// fails before its DISCONNECT is written, this fails with [MqttConnectionLostException].
+    /// Its write deadline is the configured
     /// [connection timeout][MqttClientBuilder#connectionTimeout(java.time.Duration)].
     ///
     /// This does not wait for PUBACK or PUBCOMP, although either can complete its publication
@@ -217,11 +233,13 @@ public interface MqttClient extends MqttPublisher, MqttSubscriber, AutoCloseable
     /// none later: every subscription has terminated, as [Subscription#terminated()] observes, so
     /// no handler runs; the [ConnectionListener] has returned from every notification it receives,
     /// including the last one that closing produces, while notifications dropped because it fell
-    /// behind never arrive; a credentials supplier call, which closing interrupts, has returned;
-    /// every transport has finished closing; and the synchronous continuations of the futures that
-    /// the client completes have returned, except those of this method. Afterwards the client calls
-    /// no handler, executor chosen with [DeliveryOptions], listener, supplier, [TimerScheduler],
-    /// [Transport], or continuation, and a reconnection timer that fires late does nothing.
+    /// behind never arrive; a call of the credentials supplier or of the
+    /// [EnhancedAuthentication], which closing interrupts, has returned; every transport has
+    /// finished closing; and the synchronous continuations of the futures that the client
+    /// completes have returned, except those of this method. Afterwards the client calls no
+    /// handler, executor chosen with [DeliveryOptions], listener, supplier,
+    /// [EnhancedAuthentication], [TimerScheduler], [Transport], or continuation, and a
+    /// reconnection timer that fires late does nothing.
     /// Before the future completes, the client gives the logging backend a moment to take what it
     /// has logged, as [#close()] does.
     ///
@@ -243,6 +261,44 @@ public interface MqttClient extends MqttPublisher, MqttSubscriber, AutoCloseable
     /// @return
     ///   a future that completes at the end of this client's work
     CompletableFuture<Void> terminated();
+
+    /// Authenticates the established connection again, once, with the authentication registered
+    /// by [MqttClientBuilder#enhancedAuthentication(String, EnhancedAuthentication)] (MQTT 5.0
+    /// section 4.12.1). The client begins a new exchange of that authentication, as for a
+    /// connection attempt, and the future completes when the exchange's
+    /// [accepted][EnhancedAuthentication.Exchange#accepted(EnhancedAuthentication.Input)] has
+    /// returned for the broker's acceptance. The client does this only on the connection that is
+    /// established at the call, never on a later one, and never on its own. Its other
+    /// operations go on meanwhile. The broker must support re-authentication.
+    ///
+    /// The client fails the future with [MqttConnectionLostException] when the connection of
+    /// the call has ended. Any other failure means that this call sent nothing to the broker and
+    /// did not end the connection: [IllegalStateException] after [#close()] or while an earlier
+    /// call for the connection is pending, which goes on; [UnsupportedOperationException] for a
+    /// client without an enhanced authentication; [MqttNotConnectedException] without an
+    /// established connection; [MqttCapacityException] at the limit of pending operations; or,
+    /// before the client sent anything, what the authentication threw, unchanged, or the
+    /// client's refusal of what it returned. An exception of one of these types that the
+    /// authentication throws itself, [MqttConnectionLostException] among them, cannot be told
+    /// from the client's own.
+    ///
+    /// Once the client has sent the beginning of the exchange, a failure of the
+    /// re-authentication ends the connection, and the broker may then publish the Will: a
+    /// failure of the exchange, a refusal of the broker, or the
+    /// [response timeout][MqttClientBuilder#responseTimeout(java.time.Duration)], which bounds
+    /// each wait for the broker's answer. The client reconnects as after any other lost
+    /// connection. A client that cannot authenticate again, such as an application's test
+    /// double, returns a future failed with [UnsupportedOperationException], as this default
+    /// method does.
+    ///
+    /// @return
+    ///   a future that completes when the application's exchange has accepted the broker's
+    ///   acceptance
+    default CompletableFuture<Void> reauthenticate() {
+        return CompletableFuture.failedFuture(
+                new UnsupportedOperationException("This client does not authenticate again")
+        );
+    }
 
     /// Takes a snapshot of what this client holds and has counted, which only the client can
     /// know; see [ClientStats]. The client collects it at one point, so its values agree with

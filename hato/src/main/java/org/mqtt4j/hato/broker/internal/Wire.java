@@ -50,12 +50,12 @@ sealed interface Wire permits SocketWire, MemoryWire {
     boolean unreadInput();
 
     // The next packet that has arrived whole, and the bytes that it took, or null until more
-    // arrives. Until the broker has accepted a CONNECT on the connection, as `connected` says,
-    // the packet must be a CONNECT, and one of a version that the broker does not support throws
-    // UnsupportedProtocolVersionException; afterwards it is of `version`. A packet that is not
-    // what the protocol allows there throws PacketDecodeException, after which the input has no
-    // packet boundary any more.
-    @Nullable Arrival next(boolean connected, MqttVersion version);
+    // arrives. Until the connection has had its CONNECT, as `opened` says, the packet must be a
+    // CONNECT, and one of a version that the broker does not support throws
+    // UnsupportedProtocolVersionException; afterwards it is of `version`, whether or not the
+    // broker has accepted the client yet. A packet that is not what the protocol allows there
+    // throws PacketDecodeException, after which the input has no packet boundary any more.
+    @Nullable Arrival next(boolean opened, MqttVersion version);
 
     // Takes in what has arrived since the last call. Returns how much, 0 if nothing, or -1 at
     // the end of the input.

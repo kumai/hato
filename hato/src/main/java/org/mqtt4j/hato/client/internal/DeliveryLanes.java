@@ -420,8 +420,9 @@ final class DeliveryLanes {
         runTerminations();
     }
 
-    /// The discarded session's receipt conditions end. A lane paused by one of its handler
-    /// failures resumes, because that failure no longer ends a connection.
+    /// The receipt conditions end with the receptions that they belong to: the client discarded
+    /// its session, or a CONNACK started a session of the broker's. A lane paused by one of its
+    /// handler failures resumes, because that failure no longer ends a connection.
     void sessionDiscarded() {
         lock.lock();
         try {

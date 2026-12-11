@@ -718,11 +718,30 @@ class ReceivePersistenceTest {
         }
 
         @Override
-        public void cancelCredentials(ConnectionAttempt attempt) {
+        public void authenticate(
+                Requester requester,
+                AuthenticationCall call,
+                byte @Nullable [] data
+        ) {
+            throw new AssertionError("The client has no Authentication Method");
+        }
+
+        @Override
+        public void cancelCalls(Requester requester) {
         }
 
         @Override
         public void openTransport(long generation, Duration timeout) {
+        }
+
+        @Override
+        public void stopReading(long generation) {
+            throw new AssertionError("The client has no Authentication Method");
+        }
+
+        @Override
+        public void droppedPublication() {
+            throw new AssertionError("The client has no Authentication Method");
         }
 
         @Override
