@@ -4238,7 +4238,7 @@ class SessionCoreTest {
         sut.disconnect(2);
 
         // Act
-        port.ackSlots = 14;
+        port.ackSlots = 13;
         sut.written(1, port.ackTickets.getFirst(), 0);
         sut.sendCapacityAvailable(1);
 

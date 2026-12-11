@@ -110,10 +110,12 @@ final class ClientIo {
 
     private static final int RESERVED_SEND_BYTE_LIMIT = 1024 * 1024;
 
-    // Acknowledgements leave two slots and byte headroom for lifecycle control (CONNECT,
-    // PINGREQ, DISCONNECT) in the same budget and FIFO. Old connections still holding send
-    // buffers share this budget; protocol progress must leave room for the current connection.
-    private static final int ACKNOWLEDGEMENT_COUNT_HEADROOM = 2;
+    // Acknowledgements leave three slots and byte headroom for lifecycle control (CONNECT,
+    // PINGREQ, AUTH, DISCONNECT) in the same budget and FIFO: an established connection can
+    // have a PINGREQ, an AUTH of a re-authentication, and a DISCONNECT waiting together. Old
+    // connections still holding send buffers share this budget; protocol progress must leave
+    // room for the current connection.
+    private static final int ACKNOWLEDGEMENT_COUNT_HEADROOM = 3;
 
     private static final int ACKNOWLEDGEMENT_BYTE_HEADROOM = 64 * 1024;
 
