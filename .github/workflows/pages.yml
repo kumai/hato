@@ -30,7 +30,9 @@ jobs:
       - uses: gradle/actions/setup-gradle@v6
         with:
           validate-wrappers: true
-      - run: ./gradlew :site:assembleSite
+      # The tagged commit has the SNAPSHOT version. The tag names the released one, which the
+      # titles of the API documentation show.
+      - run: ./gradlew :site:assembleSite -Pversion="${GITHUB_REF_NAME#v}"
       - uses: actions/upload-pages-artifact@v5
         with:
           path: site/build/site
