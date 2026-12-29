@@ -73,7 +73,7 @@ Gradle:
 
 ```kotlin
 dependencies {
-    implementation("org.mqtt4j:hato:1.1.0")
+    implementation("org.mqtt4j:hato:1.2.0")
 }
 ```
 
@@ -83,7 +83,7 @@ Maven:
 <dependency>
     <groupId>org.mqtt4j</groupId>
     <artifactId>hato</artifactId>
-    <version>1.1.0</version>
+    <version>1.2.0</version>
 </dependency>
 ```
 
