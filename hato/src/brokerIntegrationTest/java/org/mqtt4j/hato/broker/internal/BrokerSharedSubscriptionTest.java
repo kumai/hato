@@ -98,7 +98,7 @@ class BrokerSharedSubscriptionTest {
 
     @Test
     void members_without_a_connection_do_not_tilt_the_turns() throws Exception {
-        try (var sut = MqttBroker.start();
+        try (BrokerServer sut = BrokerServer.builder().start(loopback());
                 RawSession first = connected(sut.port(), "first");
                 RawSession second = connected(sut.port(), "second");
                 RawSession publisher = connected(sut.port(), "publisher")) {
@@ -108,6 +108,7 @@ class BrokerSharedSubscriptionTest {
             try (RawSession away = connected(sut.port(), "away", false, false)) {
                 away.subscribe("$share/workers/jobs/#", AT_LEAST_ONCE);
             }
+            awaitAway(sut, "away");
 
             // Act
             for (int i = 0; i < 6; i++) {
@@ -270,12 +271,13 @@ class BrokerSharedSubscriptionTest {
 
     @Test
     void a_member_without_a_connection_is_passed_over_while_another_has_one() throws Exception {
-        try (var sut = MqttBroker.start();
+        try (BrokerServer sut = BrokerServer.builder().start(loopback());
                 RawSession present = connected(sut.port(), "present");
                 RawSession publisher = connected(sut.port(), "publisher")) {
             try (RawSession away = connected(sut.port(), "away", false, false)) {
                 away.subscribe("$share/workers/jobs/#", AT_LEAST_ONCE);
             }
+            awaitAway(sut, "away");
             present.subscribe("$share/workers/jobs/#", AT_LEAST_ONCE);
 
             // Act: the publisher's PINGREQ comes back once the broker has routed what came before.
@@ -295,12 +297,13 @@ class BrokerSharedSubscriptionTest {
     @Test
     void while_no_member_has_a_connection_an_acknowledged_publication_waits_with_one()
             throws Exception {
-        try (var sut = MqttBroker.start();
+        try (BrokerServer sut = BrokerServer.builder().start(loopback());
                 RawSession publisher = connected(sut.port(), "publisher")) {
             for (String clientId : List.of("first", "second")) {
                 try (RawSession away = connected(sut.port(), clientId, false, false)) {
                     away.subscribe("$share/workers/jobs/#", AT_LEAST_ONCE);
                 }
+                awaitAway(sut, clientId);
             }
 
             // Act
