@@ -241,7 +241,8 @@ class TopicFilterTest {
             "$share/g/a, $share/h/a", "$share/g/a, $share/g/a/"
     })
     void dollar_prefixes_are_not_removed_or_ignored_when_matching(
-            String pattern, String topicName
+            String pattern,
+            String topicName
     ) {
         var sut = new TopicFilter(pattern);
 

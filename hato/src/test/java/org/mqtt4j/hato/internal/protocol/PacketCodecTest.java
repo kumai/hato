@@ -137,7 +137,9 @@ class PacketCodecTest {
             100c000458515454040200000000, PROTOCOL_ERROR, MQTT-3.1.2-1 (protocol name)
             """)
     void packet_violations_are_classified_by_the_wire_rule(
-            String hex, ReasonCode reason, String rule
+            String hex,
+            ReasonCode reason,
+            String rule
     ) {
         assertThatExceptionOfType(PacketDecodeException.class)
                 .isThrownBy(() -> codec.decode(HexFormat.of().parseHex(hex)))
@@ -179,7 +181,9 @@ class PacketCodecTest {
             66, PROTOCOL_ERROR, MQTT-3.1.2-22 (password without username)
             """)
     void malformed_connect_bits_are_distinguished_from_invalid_flag_dependencies(
-            int flags, ReasonCode reason, String rule
+            int flags,
+            ReasonCode reason,
+            String rule
     ) {
         byte[] wire = HexFormat.of().parseHex("100c00044d515454040200000000");
         wire[9] = (byte) flags;
@@ -396,7 +400,9 @@ class PacketCodecTest {
             $share/g/, 820e000100092473686172652f672f00, a20d000100092473686172652f672f
             """)
     void mqtt_3_1_1_preserves_dollar_prefixed_subscription_filters(
-            String pattern, String subscribeHex, String unsubscribeHex
+            String pattern,
+            String subscribeHex,
+            String unsubscribeHex
     ) {
         var filter = new TopicFilter(pattern);
         var subscription = new Packet.Subscription(filter, Qos.AT_MOST_ONCE, false, false, 0);
