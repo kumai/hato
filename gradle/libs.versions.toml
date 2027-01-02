@@ -11,7 +11,7 @@ jspecify = "1.0.1"
 errorprone = "2.54.0"
 nullaway = "0.14.4"
 errorprone-plugin = "5.2.0"
-checkstyle = "14.5.0"
+checkstyle = "14.6.0"
 micrometer = "1.18.1"
 
 [libraries]
