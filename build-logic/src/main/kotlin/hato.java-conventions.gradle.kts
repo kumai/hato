@@ -5,6 +5,7 @@
 import net.ltgt.gradle.errorprone.CheckSeverity
 import net.ltgt.gradle.errorprone.errorprone
 import org.gradle.api.artifacts.VersionCatalogsExtension
+import org.gradle.api.plugins.quality.Checkstyle
 import org.gradle.api.tasks.testing.logging.TestExceptionFormat
 
 plugins {
@@ -30,6 +31,19 @@ dependencies {
     add("errorprone", libs.findLibrary("nullaway").get())
     // Checkstyle enforces the layout and import rules of docs/conventions/java.md.
     add("checkstyle", libs.findLibrary("checkstyle").get())
+    add("checkstyle", project(":mozu")) { isTransitive = false }
+}
+
+// Share the live source trees, including suites added later, without compiling the projects.
+val checkedJava = files()
+sourceSets.all {
+    val outputDirectory = layout.buildDirectory
+    checkedJava.from(allJava.filter { !it.toPath().startsWith(outputDirectory.get().asFile.toPath()) })
+}
+val sourceFiles = configurations.dependencyScope("checkstyleSourceFiles")
+dependencies.add(sourceFiles.name, checkedJava)
+configurations.consumable("checkstyleSources") {
+    extendsFrom(sourceFiles.get())
 }
 
 tasks.withType<JavaCompile>().configureEach {
@@ -52,6 +66,12 @@ tasks.withType<JavaCompile>().configureEach {
 checkstyle {
     // Rules: config/checkstyle/checkstyle.xml. A finding fails the build, as a javac warning does.
     maxWarnings = 0
+}
+
+// Let Checkstyle snapshot the same sources it will read, even with parallel projects.
+// Running a check by itself must never schedule a source rewrite.
+tasks.withType<Checkstyle>().configureEach {
+    mustRunAfter(":mozu:formatJava")
 }
 
 tasks.withType<Javadoc>().configureEach {

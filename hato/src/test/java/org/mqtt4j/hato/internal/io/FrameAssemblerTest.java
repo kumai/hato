@@ -133,7 +133,9 @@ class FrameAssemblerTest {
             "30ffffff7f, 1024, 268435460"
     })
     void a_packet_beyond_the_size_limit_is_rejected_before_its_body_is_taken(
-            String headerHex, int maxSize, int packetSize
+            String headerHex,
+            int maxSize,
+            int packetSize
     ) {
         // Arrange: one byte of the body follows the fixed header.
         var input = ByteBuffer.wrap(HexFormat.of().parseHex(headerHex + "ab"));

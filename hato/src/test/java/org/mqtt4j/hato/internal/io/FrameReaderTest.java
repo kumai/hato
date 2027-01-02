@@ -175,7 +175,9 @@ class FrameReaderTest {
             "30ffffff7f, 1024, 268435460"
     })
     void oversized_packets_are_rejected_after_the_header_without_consuming_body_bytes(
-            String headerHex, int maxSize, int packetSize
+            String headerHex,
+            int maxSize,
+            int packetSize
     ) {
         // Arrange: the sentinel must remain unread even for the largest declared length.
         var input = new ByteArrayInputStream(HexFormat.of().parseHex(headerHex + "ab"));
