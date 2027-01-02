@@ -6,6 +6,10 @@
     <property name="charset" value="UTF-8"/>
 
     <module name="TreeWalker">
+        <module name="MethodParameters"/>
+        <module name="ConstructorParameters"/>
+        <module name="RecordComponents"/>
+
         <module name="PackageDeclaration"/>
         <module name="PackageName">
             <property name="format" value="^[a-z]+(\.[a-z][a-z0-9]*)*$"/>

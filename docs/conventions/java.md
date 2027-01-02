@@ -185,12 +185,34 @@ a reason for a constant name.
 
 ### 3.1 The standard form for calls and declarations
 
-**SHOULD**
+**MUST** for method parameters, constructor parameters, and record components
 
-Arguments and parameters laid out vertically are the standard form. A call that reads well on
-one line may stay on one line. When it grows long, break after the opening parenthesis and put
-one argument per line as a rule. Method and constructor parameters and record components are
-laid out the same way.
+When the opening and closing parentheses are on different lines, break after the opening
+parenthesis. Start each parameter or component on its own line, eight spaces deeper than
+the line where the declaration starts. Attach each separating comma to the preceding element.
+Return the closing parenthesis to the declaration's indentation as in section 3.2.
+
+This applies even to a single element and even when the only break is inside an annotation
+or a type. An element may span several lines. Commas inside an annotation or a type belong
+to that element. Blank lines and comment lines may separate elements.
+
+```java
+record CustomerInformation(
+        String id,
+        String firstName,
+        String lastName,
+        int age,
+        String phoneNumber
+) {}
+```
+
+Keep empty parentheses together as `()`. A compact record constructor has no parameter list.
+A list that fits on one line may stay there even when the body or the `throws` clause wraps.
+
+**SHOULD** for calls
+
+A call that reads well on one line may stay on one line. When it grows long, break after the
+opening parenthesis and put one argument per line as a rule.
 
 ```java
 send(clientId, packet);
@@ -209,13 +231,14 @@ You may break a line that fits within 100 characters when doing so makes the cor
 arguments or the structure of an expression easier to read. Do not collapse an existing,
 readable line break merely because the result would fit.
 
-### 3.2 A vertically laid-out argument list closes on a line of its own
+### 3.2 Closing parentheses in calls and declarations
 
 **MUST**
 
-The closing parenthesis returns to the indentation of the line where the call or declaration
-started. A following `;`, `,`, or the `{` of a declaration may share that line. For lambdas and
-text blocks, the accepted variants in section 3.4 also apply.
+When a parameter or component list spans lines, or a call's arguments are laid out vertically,
+put the closing parenthesis at the start of a new line. Align it with the indentation of the
+line where the declaration or call started. A following `;`, `,`, `{`, or `throws` clause may
+share that line. The accepted variants for calls in section 3.4 still apply.
 
 ```java
 private SubAck subscribe(

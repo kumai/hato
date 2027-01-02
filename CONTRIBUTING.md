@@ -55,6 +55,7 @@ vulnerability reporting for this repository instead.
 | `native-smoke` | GraalVM native-image smoke test | no |
 | `release-tools` | Release version and bundle checks, and the upload to Maven Central, run by the release workflow | no |
 | `build-logic` | Convention plugins | no |
+| `mozu` | Checkstyle rules and formatting tasks for Java declarations | no |
 
 The public API packages are `org.mqtt4j.hato` for the client and
 `org.mqtt4j.hato.broker` for the broker; the JPMS modules are `org.mqtt4j.hato`
@@ -126,6 +127,66 @@ their underlying principles. Apply the same principles to cases not explicitly
 covered. Checkstyle enforces the layout and import rules
 (`config/checkstyle/checkstyle.xml`); a finding fails the build. The
 `.editorconfig` at the root carries the same layout settings for editors.
+
+### Formatting Java declarations
+
+Mozu provides the [multiline declaration rules](docs/conventions/java.md#31-the-standard-form-for-calls-and-declarations)
+that Checkstyle enforces for method and constructor parameters and record
+components. Choose the first line break yourself. Run the following commands
+from the root. The first three list rules and preview changes. The last
+applies the selected fixes.
+
+```sh
+./gradlew formatJavaRules
+./gradlew formatJavaPreview
+./gradlew formatJavaPreview --path=hato/src/test/java --rule=MethodParameters
+./gradlew formatJava --path=hato/src/test/java --rule=MethodParameters
+```
+
+Only `formatJava` writes sources. It requires a file or directory in `--path`.
+Use `--path=.` to include the entire build. Directories include subdirectories
+unless you add `--no-recursive`. The tasks include new files in checked Java
+source sets, including integration tests. Each project's build directory is
+excluded. A source package named `build` is eligible.
+
+Repeat `--path` or `--rule` to combine selections. Use the name printed in brackets
+by Checkstyle, without the brackets. Omitting `--rule` selects every enabled fix.
+Each explicit path must match at least one Java file that Checkstyle actually
+checks. An invalid selection stops the run before any files change.
+
+Checkstyle reports each misplaced element, comma or closing parenthesis.
+When Mozu reindents an element, it also reindents preceding standalone `//`
+and `///` lines that shared its indentation, even across blank lines. It keeps
+the blank lines, trailing comments and comments at other depths in place.
+
+Mozu fixes a declaration as a unit. If a suppression covers part of the fix
+or an aligned block comment would be left behind, Mozu skips the declaration.
+Preview and apply both check that the edits preserve Java tokens and comments,
+introduce no new findings and preserve the suppression status of remaining
+findings.
+
+Each diagnostic starts with the location in the original source. Skipped and
+manual findings also show their location after formatting if it changed.
+A proposed line in a skip reason refers to the rejected edit. A successful
+task can still report skipped changes. Review the diff and fix any remaining
+issues by hand before rerunning the checks.
+
+When you request both `formatJava` and a Checkstyle task, Gradle runs the
+check after formatting. Running checks alone never schedules formatting.
+For a full build of the formatted sources, run `formatJava` and `build` in
+separate invocations so compilation also sees the edits.
+
+Avoid editing selected files while `formatJava` runs. Mozu checks the file's
+identity when available, modification time, size and contents before replacing
+each file atomically. A save between the last check and replacement can still
+be lost. If a write fails, the task stops and lists which files it updated and
+which it left unwritten.
+
+To test task ordering and cache reuse, run `mozu/src/test/format-java-order.sh`
+from the repository root. Repeat with `--no-watch-fs` to exercise builds without
+file system watching. Each run uses a temporary copy and its own build cache.
+
+### Review guidelines
 
 A few points sit outside code style and are checked in review:
 
