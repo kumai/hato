@@ -135,7 +135,7 @@ within each group.
 
 1. Java standard library
 2. Third-party libraries
-3. `org.mqtt4j.hato.*`
+3. `org.mqtt4j.*`
 4. Static imports
 
 Leave no unused or redundant imports. Static imports such as `requireNonNull` and AssertJ's
